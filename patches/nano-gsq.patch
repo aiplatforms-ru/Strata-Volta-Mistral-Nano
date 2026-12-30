@@ -1,0 +1,2739 @@
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -2668,6 +2668,167 @@
+         k_idx, idx_k_cache, pos_start, T, idx_dim);
+ }
+ 
++// GV100 exact scorer. Same 16-lane tree and accumulation order as k_dsa_indexer_scores_vec.
++template<int Q, bool INTERLEAVE>
++__global__ void __launch_bounds__(128,4)
++k_v70_exact(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
++            const __nv_bfloat16* __restrict__ idx_k_cache,float* __restrict__ scores,
++            int pos_start,int score_stride,float w_scale) {
++    constexpr int heads=4;
++    int base=Q*(INTERLEAVE?(blockIdx.y*gridDim.x+blockIdx.x)%gridDim.y:blockIdx.y);
++    int tile=INTERLEAVE?(blockIdx.y*gridDim.x+blockIdx.x)/gridDim.y:blockIdx.x;
++    const int tid=threadIdx.x, slane=tid&15;
++    int j=tile*8+(tid>>4);
++    if(tile*8>pos_start+base+Q-1)return;
++    __shared__ uint4 qs[Q*4][16];
++    __shared__ float ws[Q*4];
++    #pragma unroll
++    for(int col=tid;col<Q*64;col+=128)
++        qs[col>>4][col&15]=__ldg(reinterpret_cast<const uint4*>(q_idx)+(long long)base*64+col);
++    if(tid<Q*4) ws[tid]=nc_bf16_to_f32_dev(w_idx[base*4+tid])*w_scale;
++    const uint4 kb = j<score_stride ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache)+(long long)j*16+slane):make_uint4(0,0,0,0);
++    const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
++    const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
++    const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
++    const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
++    __syncthreads();
++    #pragma unroll 1
++    for(int i=0;i<Q;i++){
++        float total=0.f;
++        #pragma unroll
++        for(int h=0;h<heads;h++){
++            uint4 qb=qs[i*4+h][slane];
++        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++        const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
++        const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
++        float dot = q01.x * k01.x + q01.y * k01.y
++                  + q23.x * k23.x + q23.y * k23.y
++                  + q45.x * k45.x + q45.y * k45.y
++                  + q67.x * k67.x + q67.y * k67.y;
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
++
++            total=fmaf(ws[i*4+h],fmaxf(0.f,dot),total);
++        }
++        if(slane==0 && j<=pos_start+base+i)scores[(long long)(base+i)*score_stride+j]=total;
++    }
++}
++
++template<int Q,int B,bool REG>
++__global__ void __launch_bounds__(B,3)
++k_decode70(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
++            const __nv_bfloat16* __restrict__ idx_k_cache,float* __restrict__ scores,
++            int pos_start,int score_stride,float w_scale) {
++    constexpr int heads=4;
++    const int base=Q*blockIdx.y;
++    const int tid=threadIdx.x, slane=tid&15;
++    int j=blockIdx.x*(B/16)+(tid>>4);
++    __shared__ uint4 qs[Q*4][16];
++    __shared__ float ws[Q*4];
++    if constexpr(!REG){
++        for(int col=tid;col<Q*64;col+=B)
++            qs[col>>4][col&15]=__ldg(reinterpret_cast<const uint4*>(q_idx)+(long long)base*64+col);
++        if(tid<Q*4) ws[tid]=nc_bf16_to_f32_dev(w_idx[base*4+tid])*w_scale;
++    }
++    const uint4 kb = j<score_stride ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache)+(long long)j*16+slane):make_uint4(0,0,0,0);
++    const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
++    const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
++    const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
++    const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
++    if constexpr(!REG) __syncthreads();
++    #pragma unroll
++    for(int i=0;i<Q;i++){
++        float total=0.f;
++        #pragma unroll
++        for(int h=0;h<heads;h++){
++            uint4 qb=REG?__ldg(reinterpret_cast<const uint4*>(q_idx)+(base+i)*64+h*16+slane):qs[i*4+h][slane];
++        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++        const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
++        const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
++        float dot = q01.x * k01.x + q01.y * k01.y
++                  + q23.x * k23.x + q23.y * k23.y
++                  + q45.x * k45.x + q45.y * k45.y
++                  + q67.x * k67.x + q67.y * k67.y;
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
++        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
++
++            total=fmaf(REG?nc_bf16_to_f32_dev(w_idx[(base+i)*4+h])*w_scale:ws[i*4+h],fmaxf(0.f,dot),total);
++        }
++        if(slane==0 && j<=pos_start+base+i)scores[(long long)(base+i)*score_stride+j]=total;
++    }
++}
++
++// Volta GV100. 64 keys by 16 tokens (4 index heads each), dimension 128.
++// Two adjacent 16x16 products per warp. Shared storage reused by the epilogue.
++__global__ void __launch_bounds__(256,2)
++k_v70_index_wmma(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ w,
++                 const __nv_bfloat16* __restrict__ keys, float* __restrict__ out,
++                 int pos,int rows,int stride,float scale) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    using namespace nvcuda;
++    constexpr int LD=136;
++    __shared__ __align__(128) __half a[128*LD];
++    const int tid=threadIdx.x, warp=tid>>5;
++    const int t0=16*blockIdx.y,k0=64*blockIdx.x;
++    if (k0>=pos+t0+16) return;
++    #pragma unroll
++    for(int u=0;u<8;++u) {
++        const int row=(tid>>4)+16*u,col=(tid&15)*8;
++        const int ix=u<4?t0*4+row:k0+row-64;
++        const auto* src=u<4?q:keys;
++        uint4 v=make_uint4(0,0,0,0);
++        if(ix<(u<4?rows*4:stride)) v=__ldg(reinterpret_cast<const uint4*>(src+ix*128+col));
++        const unsigned p[4]={v.x,v.y,v.z,v.w};
++        uint4 h;
++        #pragma unroll
++        for(int i=0;i<4;i++){
++            const float lo=__uint_as_float(p[i]<<16),hi=__uint_as_float(p[i]&0xffff0000u);
++            const auto hv=__floats2half2_rn(fminf(fmaxf(lo,-65504.f),65504.f),fminf(fmaxf(hi,-65504.f),65504.f));
++            memcpy(reinterpret_cast<unsigned*>(&h)+i,&hv,4);
++        }
++        *reinterpret_cast<uint4*>(a+row*LD+col)=h;
++    }
++    __syncthreads();
++    wmma::fragment<wmma::accumulator,16,16,16,float> c0,c1;
++    wmma::fill_fragment(c0,0.f); wmma::fill_fragment(c1,0.f);
++    const int qr=16*(warp>>1),kr=32*(warp&1);
++    #pragma unroll
++    for(int i=0;i<128;i+=16){
++        wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> fa;
++        wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> fb,fc;
++        wmma::load_matrix_sync(fa,a+qr*LD+i,LD);
++        wmma::load_matrix_sync(fb,a+(64+kr)*LD+i,LD);
++        wmma::load_matrix_sync(fc,a+(80+kr)*LD+i,LD);
++        wmma::mma_sync(c0,fa,fb,c0);
++        wmma::mma_sync(c1,fa,fc,c1);
++    }
++    __syncthreads();
++    float* tmp=reinterpret_cast<float*>(a);
++    wmma::store_matrix_sync(tmp+qr*64+kr,c0,64,wmma::mem_row_major);
++    wmma::store_matrix_sync(tmp+qr*64+kr+16,c1,64,wmma::mem_row_major);
++    __syncthreads();
++    #pragma unroll
++    for(int r=0;r<4;++r){
++        const int j=k0+(tid&63), t=(tid>>6)+4*r, tok=t0+t;
++        if(tok<rows && j<=pos+tok){
++            float score=0.f;
++            #pragma unroll
++            for(int h=0;h<4;h++){
++                float wh=nc_bf16_to_f32_dev(w[tok*4+h])*scale;
++                score=fmaf(wh,fmaxf(0.f,tmp[(t*4+h)*64+(tid&63)]),score);
++            }
++            out[(long long)tok*stride+j]=score;
++        }
++    }
++#endif
++}
++
+ // Vectorized 128-bit LDG.E.128 DSA Lightning Indexer scorer (8 keys/block, shared Q_idx, ~850 GB/s at 256K!)
+ __global__ void __launch_bounds__(128, 4)
+ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
+@@ -3052,6 +3213,33 @@
+     int max_kv = pos_start + T;
+     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+ #if !defined(STRATA_USE_HIP)
++    static const int i70=std::getenv("LAB_DSA")?std::atoi(std::getenv("LAB_DSA")):0;
++    if (i70 && T<=8 && scores_only && max_kv>=16384 && idx_heads==4 && idx_dim==128 && nc_device_sm_version(0)==70) {
++        if (T%2==0) {
++            if (i70==1) { k_decode70<2,128,0><<<dim3((max_kv+7)/8,T/2),128,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++            if (i70==2) { k_decode70<2,256,0><<<dim3((max_kv+15)/16,T/2),256,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++            if (i70==3) { k_decode70<2,128,1><<<dim3((max_kv+7)/8,T/2),128,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++            if (i70==4) { k_decode70<2,256,1><<<dim3((max_kv+15)/16,T/2),256,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++        }
++        if (T%2!=0) {
++            if (i70==1) { k_decode70<1,128,0><<<dim3((max_kv+7)/8,T/1),128,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++            if (i70==2) { k_decode70<1,256,0><<<dim3((max_kv+15)/16,T/1),256,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++            if (i70==3) { k_decode70<1,128,1><<<dim3((max_kv+7)/8,T/1),128,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++            if (i70==4) { k_decode70<1,256,1><<<dim3((max_kv+15)/16,T/1),256,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale); return; }
++        }
++    }
++    static const int v70 = !std::getenv("LAB_V70_INDEX") ? 0 : std::atoi(std::getenv("LAB_V70_INDEX"));
++    if(v70 && scores_only && T>=16 && idx_heads==4 && idx_dim==128 && nc_device_sm_version(0)==70) {
++        if(v70==2) {
++            if(T%4==0) {
++                k_v70_exact<4,true><<<dim3((max_kv+7)/8,T/4),128,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,max_kv,w_scale);
++                return;
++            }
++        } else {
++        k_v70_index_wmma<<<dim3((max_kv+63)/64,(T+15)/16),256,0,stream>>>(q_idx,w_idx,idx_k_cache,score_scratch,pos_start,T,max_kv,w_scale);
++        return;
++        }
++    }
+     if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+         dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
+         k_dsa_indexer_scores_tc<<<grid_tc, 64, 0, stream>>>(
+@@ -3239,6 +3427,406 @@
+     }
+ }
+ 
++
++#if !defined(STRATA_USE_HIP)
++__global__ void __launch_bounds__(512, 2)
++k_sm70_q8_1(const __nv_bfloat16* __restrict__ q,
++                 const void* __restrict__ k_cache,
++                 const void* __restrict__ v_cache,
++                 const int32_t* __restrict__ sparse_idx,
++                 int topk,
++                 __nv_bfloat16* __restrict__ direct_out,
++                 float* __restrict__ partial_out,
++                 float* __restrict__ partial_ml,
++                 int pos_start, int n_heads, int n_splits) {
++    constexpr auto KV=NcKvType::Q8_0;
++    const int n_hg = n_heads >> 4; // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
++    const int t    = blockIdx.x / n_hg;
++    const int hg   = blockIdx.x % n_hg;
++    const int sp   = blockIdx.y;
++    const int tid  = threadIdx.x;  // 0..511
++    const int wid  = tid >> 5;     // 0..15 (local Q head)
++    const int lane = tid & 31;     // 0..31 (8 dims/lane)
++    const int h    = hg * 16 + wid;
++    const int th   = t * n_heads + h;
++
++    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
++    const int chunk  = (kv_len + n_splits - 1) / n_splits;
++    const int i0     = sp * chunk;
++    const int i1     = min(i0 + chunk, kv_len);
++
++    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : ((KV == NcKvType::Q8_0) ? 272 : 144);
++    constexpr int ROW_U4    = ROW_BYTES / 16; // 32 (BF16), 17 (Q8_0), 9 (Q4_0)
++    constexpr int SMEM_U4   = (KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10);
++    __shared__ uint4 s_k[8][SMEM_U4];
++    __shared__ uint4 s_v[8][SMEM_U4];
++
++    // A loader warp expands each row once. All sixteen heads reuse it.
++    __shared__ float4 wide[16][2][32];
++    __shared__ int valid[8];
++    const float scale = 1.0f / 16.0f; // 1 / sqrt(256)
++    const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
++    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++    const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
++    const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
++    const float q0 = q01.x * scale, q1 = q01.y * scale;
++    const float q2 = q23.x * scale, q3 = q23.y * scale;
++    const float q4 = q45.x * scale, q5 = q45.y * scale;
++    const float q6 = q67.x * scale, q7 = q67.y * scale;
++
++    float m_max = -FLT_MAX;
++    float l_sum = 0.0f;
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
++
++    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
++    const int is_v_loader = tid >> 8;        // 0 -> K, 1 -> V
++    const int ld_tk       = (tid >> 5) & 7;  // 0..7
++    const int ld_d8       = tid & 31;        // 0..31
++    const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
++    const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
++
++    for (int base = i0; base < i1; base += 8) {
++        const int cnt = min(8, i1 - base);
++        int kv_pos = -1;
++        if (ld_tk < cnt) {
++            kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
++        }
++        if (kv_pos >= 0 && ld_d8 < ROW_U4) {
++            if (!is_v_loader) {
++                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
++            } else {
++                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
++            }
++        }
++        __syncwarp();
++        if (kv_pos >= 0) {
++            float x[8];
++            d_unpack_smem_kv8<KV>(is_v_loader ? s_v[ld_tk] : s_k[ld_tk],lane,x);
++            wide[wid][0][lane]=make_float4(x[0],x[1],x[2],x[3]);
++            wide[wid][1][lane]=make_float4(x[4],x[5],x[6],x[7]);
++        }
++        if (!is_v_loader && lane == 0) valid[ld_tk]=kv_pos>=0;
++        __syncthreads();
++        #pragma unroll 1
++        for (int tk=0;tk<8;tk++){
++            if(!valid[tk]) continue;
++            const auto ka=wide[tk][0][lane], kb=wide[tk][1][lane];
++            const float kv[8]={ka.x,ka.y,ka.z,ka.w,kb.x,kb.y,kb.z,kb.w};
++            float dot = q0 * kv[0] + q1 * kv[1]
++                      + q2 * kv[2] + q3 * kv[3]
++                      + q4 * kv[4] + q5 * kv[5]
++                      + q6 * kv[6] + q7 * kv[7];
++            float qk = warp_reduce_sum(dot);
++
++            float new_max = fmaxf(m_max, qk);
++            float alpha   = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
++            float p       = __expf(qk - new_max);
++
++            const auto va=wide[tk+8][0][lane], vb=wide[tk+8][1][lane];
++            const float vv[8]={va.x,va.y,va.z,va.w,vb.x,vb.y,vb.z,vb.w};
++
++            a0 = fmaf(a0, alpha, p * vv[0]);
++            a1 = fmaf(a1, alpha, p * vv[1]);
++            a2 = fmaf(a2, alpha, p * vv[2]);
++            a3 = fmaf(a3, alpha, p * vv[3]);
++            a4 = fmaf(a4, alpha, p * vv[4]);
++            a5 = fmaf(a5, alpha, p * vv[5]);
++            a6 = fmaf(a6, alpha, p * vv[6]);
++            a7 = fmaf(a7, alpha, p * vv[7]);
++            l_sum = fmaf(l_sum, alpha, p);
++            m_max = new_max;
++        }
++        __syncthreads();
++    }
++
++    if (n_splits == 1) {
++        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
++        uint4 ob;
++        ob.x = nc_f32x2_to_bf162_bits(a0 * inv_l, a1 * inv_l);
++        ob.y = nc_f32x2_to_bf162_bits(a2 * inv_l, a3 * inv_l);
++        ob.z = nc_f32x2_to_bf162_bits(a4 * inv_l, a5 * inv_l);
++        ob.w = nc_f32x2_to_bf162_bits(a6 * inv_l, a7 * inv_l);
++        reinterpret_cast<uint4*>(direct_out + (int64_t)th * 256)[lane] = ob;
++    } else {
++        float* po = partial_out + ((int64_t)th * n_splits + sp) * 256 + lane * 8;
++        reinterpret_cast<float4*>(po)[0] = make_float4(a0, a1, a2, a3);
++        reinterpret_cast<float4*>(po)[1] = make_float4(a4, a5, a6, a7);
++        if (lane == 0) {
++            int64_t ml_idx = ((int64_t)th * n_splits + sp) * 2;
++            partial_ml[ml_idx + 0] = m_max;
++            partial_ml[ml_idx + 1] = l_sum;
++        }
++    }
++}
++
++__global__ void __launch_bounds__(512, 2)
++k_sm70_q8_4(const __nv_bfloat16* __restrict__ q,
++                 const void* __restrict__ k_cache,
++                 const void* __restrict__ v_cache,
++                 const int32_t* __restrict__ sparse_idx,
++                 int topk,
++                 __nv_bfloat16* __restrict__ direct_out,
++                 float* __restrict__ partial_out,
++                 float* __restrict__ partial_ml,
++                 int pos_start, int n_heads, int n_splits) {
++    constexpr auto KV=NcKvType::Q8_0;
++    const int n_hg = n_heads >> 4; // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
++    const int t    = blockIdx.x / n_hg;
++    const int hg   = blockIdx.x % n_hg;
++    const int sp   = blockIdx.y;
++    const int tid  = threadIdx.x;  // 0..511
++    const int wid  = tid >> 5;     // 0..15 (local Q head)
++    const int lane = tid & 31;     // 0..31 (8 dims/lane)
++    const int h    = hg * 16 + wid;
++    const int th   = t * n_heads + h;
++
++    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
++    const int chunk  = (kv_len + n_splits - 1) / n_splits;
++    const int i0     = sp * chunk;
++    const int i1     = min(i0 + chunk, kv_len);
++
++    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : ((KV == NcKvType::Q8_0) ? 272 : 144);
++    constexpr int ROW_U4    = ROW_BYTES / 16; // 32 (BF16), 17 (Q8_0), 9 (Q4_0)
++    constexpr int SMEM_U4   = (KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10);
++    __shared__ uint4 s_k[8][SMEM_U4];
++    __shared__ uint4 s_v[8][SMEM_U4];
++
++    // A loader warp expands each row once. All sixteen heads reuse it.
++    __shared__ float4 wide[16][2][32];
++    __shared__ int valid[8];
++    const float scale = 1.0f / 16.0f; // 1 / sqrt(256)
++    const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
++    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++    const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
++    const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
++    const float q0 = q01.x * scale, q1 = q01.y * scale;
++    const float q2 = q23.x * scale, q3 = q23.y * scale;
++    const float q4 = q45.x * scale, q5 = q45.y * scale;
++    const float q6 = q67.x * scale, q7 = q67.y * scale;
++
++    float m_max = -FLT_MAX;
++    float l_sum = 0.0f;
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
++
++    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
++    const int is_v_loader = tid >> 8;        // 0 -> K, 1 -> V
++    const int ld_tk       = (tid >> 5) & 7;  // 0..7
++    const int ld_d8       = tid & 31;        // 0..31
++    const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
++    const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
++
++    for (int base = i0; base < i1; base += 8) {
++        const int cnt = min(8, i1 - base);
++        int kv_pos = -1;
++        if (ld_tk < cnt) {
++            kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
++        }
++        if (kv_pos >= 0 && ld_d8 < ROW_U4) {
++            if (!is_v_loader) {
++                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
++            } else {
++                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
++            }
++        }
++        __syncwarp();
++        if (kv_pos >= 0) {
++            float x[8];
++            d_unpack_smem_kv8<KV>(is_v_loader ? s_v[ld_tk] : s_k[ld_tk],lane,x);
++            wide[wid][0][lane]=make_float4(x[0],x[1],x[2],x[3]);
++            wide[wid][1][lane]=make_float4(x[4],x[5],x[6],x[7]);
++        }
++        if (!is_v_loader && lane == 0) valid[ld_tk]=kv_pos>=0;
++        __syncthreads();
++        #pragma unroll 4
++        for (int tk=0;tk<8;tk++){
++            if(!valid[tk]) continue;
++            const auto ka=wide[tk][0][lane], kb=wide[tk][1][lane];
++            const float kv[8]={ka.x,ka.y,ka.z,ka.w,kb.x,kb.y,kb.z,kb.w};
++            float dot = q0 * kv[0] + q1 * kv[1]
++                      + q2 * kv[2] + q3 * kv[3]
++                      + q4 * kv[4] + q5 * kv[5]
++                      + q6 * kv[6] + q7 * kv[7];
++            float qk = warp_reduce_sum(dot);
++
++            float new_max = fmaxf(m_max, qk);
++            float alpha   = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
++            float p       = __expf(qk - new_max);
++
++            const auto va=wide[tk+8][0][lane], vb=wide[tk+8][1][lane];
++            const float vv[8]={va.x,va.y,va.z,va.w,vb.x,vb.y,vb.z,vb.w};
++
++            a0 = fmaf(a0, alpha, p * vv[0]);
++            a1 = fmaf(a1, alpha, p * vv[1]);
++            a2 = fmaf(a2, alpha, p * vv[2]);
++            a3 = fmaf(a3, alpha, p * vv[3]);
++            a4 = fmaf(a4, alpha, p * vv[4]);
++            a5 = fmaf(a5, alpha, p * vv[5]);
++            a6 = fmaf(a6, alpha, p * vv[6]);
++            a7 = fmaf(a7, alpha, p * vv[7]);
++            l_sum = fmaf(l_sum, alpha, p);
++            m_max = new_max;
++        }
++        __syncthreads();
++    }
++
++    if (n_splits == 1) {
++        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
++        uint4 ob;
++        ob.x = nc_f32x2_to_bf162_bits(a0 * inv_l, a1 * inv_l);
++        ob.y = nc_f32x2_to_bf162_bits(a2 * inv_l, a3 * inv_l);
++        ob.z = nc_f32x2_to_bf162_bits(a4 * inv_l, a5 * inv_l);
++        ob.w = nc_f32x2_to_bf162_bits(a6 * inv_l, a7 * inv_l);
++        reinterpret_cast<uint4*>(direct_out + (int64_t)th * 256)[lane] = ob;
++    } else {
++        float* po = partial_out + ((int64_t)th * n_splits + sp) * 256 + lane * 8;
++        reinterpret_cast<float4*>(po)[0] = make_float4(a0, a1, a2, a3);
++        reinterpret_cast<float4*>(po)[1] = make_float4(a4, a5, a6, a7);
++        if (lane == 0) {
++            int64_t ml_idx = ((int64_t)th * n_splits + sp) * 2;
++            partial_ml[ml_idx + 0] = m_max;
++            partial_ml[ml_idx + 1] = l_sum;
++        }
++    }
++}
++
++__global__ void __launch_bounds__(512, 2)
++k_sm70_q8_8(const __nv_bfloat16* __restrict__ q,
++                 const void* __restrict__ k_cache,
++                 const void* __restrict__ v_cache,
++                 const int32_t* __restrict__ sparse_idx,
++                 int topk,
++                 __nv_bfloat16* __restrict__ direct_out,
++                 float* __restrict__ partial_out,
++                 float* __restrict__ partial_ml,
++                 int pos_start, int n_heads, int n_splits) {
++    constexpr auto KV=NcKvType::Q8_0;
++    const int n_hg = n_heads >> 4; // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
++    const int t    = blockIdx.x / n_hg;
++    const int hg   = blockIdx.x % n_hg;
++    const int sp   = blockIdx.y;
++    const int tid  = threadIdx.x;  // 0..511
++    const int wid  = tid >> 5;     // 0..15 (local Q head)
++    const int lane = tid & 31;     // 0..31 (8 dims/lane)
++    const int h    = hg * 16 + wid;
++    const int th   = t * n_heads + h;
++
++    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
++    const int chunk  = (kv_len + n_splits - 1) / n_splits;
++    const int i0     = sp * chunk;
++    const int i1     = min(i0 + chunk, kv_len);
++
++    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : ((KV == NcKvType::Q8_0) ? 272 : 144);
++    constexpr int ROW_U4    = ROW_BYTES / 16; // 32 (BF16), 17 (Q8_0), 9 (Q4_0)
++    constexpr int SMEM_U4   = (KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10);
++    __shared__ uint4 s_k[8][SMEM_U4];
++    __shared__ uint4 s_v[8][SMEM_U4];
++
++    // A loader warp expands each row once. All sixteen heads reuse it.
++    __shared__ float4 wide[16][2][32];
++    __shared__ int valid[8];
++    const float scale = 1.0f / 16.0f; // 1 / sqrt(256)
++    const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
++    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++    const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
++    const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
++    const float q0 = q01.x * scale, q1 = q01.y * scale;
++    const float q2 = q23.x * scale, q3 = q23.y * scale;
++    const float q4 = q45.x * scale, q5 = q45.y * scale;
++    const float q6 = q67.x * scale, q7 = q67.y * scale;
++
++    float m_max = -FLT_MAX;
++    float l_sum = 0.0f;
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
++
++    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
++    const int is_v_loader = tid >> 8;        // 0 -> K, 1 -> V
++    const int ld_tk       = (tid >> 5) & 7;  // 0..7
++    const int ld_d8       = tid & 31;        // 0..31
++    const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
++    const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
++
++    for (int base = i0; base < i1; base += 8) {
++        const int cnt = min(8, i1 - base);
++        int kv_pos = -1;
++        if (ld_tk < cnt) {
++            kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
++        }
++        if (kv_pos >= 0 && ld_d8 < ROW_U4) {
++            if (!is_v_loader) {
++                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
++            } else {
++                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
++            }
++        }
++        __syncwarp();
++        if (kv_pos >= 0) {
++            float x[8];
++            d_unpack_smem_kv8<KV>(is_v_loader ? s_v[ld_tk] : s_k[ld_tk],lane,x);
++            wide[wid][0][lane]=make_float4(x[0],x[1],x[2],x[3]);
++            wide[wid][1][lane]=make_float4(x[4],x[5],x[6],x[7]);
++        }
++        if (!is_v_loader && lane == 0) valid[ld_tk]=kv_pos>=0;
++        __syncthreads();
++        #pragma unroll 8
++        for (int tk=0;tk<8;tk++){
++            if(!valid[tk]) continue;
++            const auto ka=wide[tk][0][lane], kb=wide[tk][1][lane];
++            const float kv[8]={ka.x,ka.y,ka.z,ka.w,kb.x,kb.y,kb.z,kb.w};
++            float dot = q0 * kv[0] + q1 * kv[1]
++                      + q2 * kv[2] + q3 * kv[3]
++                      + q4 * kv[4] + q5 * kv[5]
++                      + q6 * kv[6] + q7 * kv[7];
++            float qk = warp_reduce_sum(dot);
++
++            float new_max = fmaxf(m_max, qk);
++            float alpha   = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
++            float p       = __expf(qk - new_max);
++
++            const auto va=wide[tk+8][0][lane], vb=wide[tk+8][1][lane];
++            const float vv[8]={va.x,va.y,va.z,va.w,vb.x,vb.y,vb.z,vb.w};
++
++            a0 = fmaf(a0, alpha, p * vv[0]);
++            a1 = fmaf(a1, alpha, p * vv[1]);
++            a2 = fmaf(a2, alpha, p * vv[2]);
++            a3 = fmaf(a3, alpha, p * vv[3]);
++            a4 = fmaf(a4, alpha, p * vv[4]);
++            a5 = fmaf(a5, alpha, p * vv[5]);
++            a6 = fmaf(a6, alpha, p * vv[6]);
++            a7 = fmaf(a7, alpha, p * vv[7]);
++            l_sum = fmaf(l_sum, alpha, p);
++            m_max = new_max;
++        }
++        __syncthreads();
++    }
++
++    if (n_splits == 1) {
++        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
++        uint4 ob;
++        ob.x = nc_f32x2_to_bf162_bits(a0 * inv_l, a1 * inv_l);
++        ob.y = nc_f32x2_to_bf162_bits(a2 * inv_l, a3 * inv_l);
++        ob.z = nc_f32x2_to_bf162_bits(a4 * inv_l, a5 * inv_l);
++        ob.w = nc_f32x2_to_bf162_bits(a6 * inv_l, a7 * inv_l);
++        reinterpret_cast<uint4*>(direct_out + (int64_t)th * 256)[lane] = ob;
++    } else {
++        float* po = partial_out + ((int64_t)th * n_splits + sp) * 256 + lane * 8;
++        reinterpret_cast<float4*>(po)[0] = make_float4(a0, a1, a2, a3);
++        reinterpret_cast<float4*>(po)[1] = make_float4(a4, a5, a6, a7);
++        if (lane == 0) {
++            int64_t ml_idx = ((int64_t)th * n_splits + sp) * 2;
++            partial_ml[ml_idx + 0] = m_max;
++            partial_ml[ml_idx + 1] = l_sum;
++        }
++    }
++}
++
++
++#endif
+ template <NcKvType KV>
+ __device__ __forceinline__ float d_load_kv_elem(const void* cache, int kv_pos, int d, int head_dim) {
+     if constexpr (KV == NcKvType::BF16) {
+@@ -3557,6 +4145,20 @@
+                 q, k_cache, v_cache, sparse_idx, topk,
+                 out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+         } else if (kv_type == NcKvType::Q8_0) {
++
++#if !defined(STRATA_USE_HIP)
++        static const int LAB_Q8=std::getenv("LAB_Q8")?std::atoi(std::getenv("LAB_Q8")):0;
++        if (nc_device_sm_version(0)==70 && LAB_Q8==1) k_sm70_q8_1<<<grid, 512, 0, stream>>>(
++                q, k_cache, v_cache, sparse_idx, topk,
++                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits); else
++        if (nc_device_sm_version(0)==70 && LAB_Q8==4) k_sm70_q8_4<<<grid, 512, 0, stream>>>(
++                q, k_cache, v_cache, sparse_idx, topk,
++                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits); else
++        if (nc_device_sm_version(0)==70 && LAB_Q8==8) k_sm70_q8_8<<<grid, 512, 0, stream>>>(
++                q, k_cache, v_cache, sparse_idx, topk,
++                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits); else
++
++#endif
+             k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
+                 q, k_cache, v_cache, sparse_idx, topk,
+                 out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+@@ -1,3 +1,7 @@
++#include <sys/mman.h>
++#include <unordered_map>
++#include <pthread.h>
++#include <sched.h>
+ // ncx_cpu_expert.cpp - thread pool, decode tables, scalar kernels and runtime ISA dispatch for the CPU expert path.
+ // See ncx_cpu_expert.hpp. The SIMD row kernels live in ncx_cpu_expert_avx2.cpp / ncx_cpu_expert_avx512.cpp, which
+ // are the only TUs compiled with AVX flags (selected at runtime).
+@@ -5,6 +9,14 @@
+ 
+ #include "ncx_cpu_expert_impl.hpp"
+ #include "ncx_iq_codec.cuh"
++#include "ncx_cpu_expert_iq.hpp"
++namespace ncx::cpux {
++void iq_pack(int,const uint8_t*,uint8_t*,int);
++void iq_fast(int,const uint8_t*,int,int,int,const Q8KBlk* const*,int,float*const*);
++void iq_raw(int,const uint8_t*,int,int,int,const float*const*,int,float*const*);
++void xe_quant(const float*,int,Q8KBlk*);
++void xe_rows(int,const uint8_t*,int,int,int,const Q8KBlk* const*,int,float*const*);
++}
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -203,6 +215,24 @@
+     Tables T;
+     RowsDotFn dot = rows_dot_scalar;
+     const char* isa_name = "scalar";
++    bool xe_on=std::getenv("XE_SHARE")!=nullptr;
++    struct alignas(64) Ready { std::atomic<uint32_t> bits{0}; };
++    Ready ready[32];
++    bool shared=false;
++    int min_jobs=std::getenv("XE_MIN") ? std::atoi(std::getenv("XE_MIN")) : 1;
++    bool wide=std::getenv("XE_WIDE")!=nullptr;
++    std::vector<Q8KBlk> inputs, hidden;
++    struct Fast {int rank; const uint8_t* w1=nullptr;const uint8_t* w2=nullptr;};
++    std::unordered_map<const uint8_t*, Fast> fast;
++    uint64_t rank_counts[32]={}, lookup=0, h1=0, h2=0;
++    uint8_t* iq_arena=nullptr;
++    size_t iq_bytes=0;
++    const uint8_t *fw1[32]={}, *fw2[32]={};
++    ~Impl(){if(iq_arena)munmap(iq_arena,iq_bytes);}
++    bool count_xe = std::getenv("XE_STATS")!=nullptr;
++    uint64_t codec[64][64]={},counts[64]={},msize[9]={},q1blocks=0,q2blocks=0;
++    uint64_t ncall=0, rows=0, lastns=0, waitns=0,submitns=0;
++    static uint64_t tick() {return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+     int nthreads = 1;
+     int spin_us = 200;
+     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
+@@ -277,7 +307,16 @@
+         const int pmode = 1 | ((j0.flags & 2) ? 2 : 0);
+         for (int bb = b; bb < b + nb; ++bb) {
+             alignas(64) float h[UMAX][P1_BLK];
+-            if (M == 1) {
++            if(iq_arena && nu<=32 && fw1[u]){
++                const Q8KBlk* q[UMAX];float* dst[UMAX];
++                for(int m=0;m<M;++m){if(shared)q[m]=inputs.data()+3*mj[m];dst[m]=h[m];}
++                if(shared)iq_fast(j0.c1,fw1[u],3,bb*128,128,q,M,dst);
++                else iq_raw(j0.c1,fw1[u],3,bb*128,128,xs,M,dst);
++            } else if(shared){
++                const Q8KBlk* q[UMAX];float* dst[UMAX];
++                for(int m=0;m<M;++m){q[m]=inputs.data()+3*mj[m];dst[m]=h[m];}
++                xe_rows(j0.c1,j0.slab,3,bb*128,128,q,M,dst);
++            } else if (M == 1) {
+                 const int j = mj[0];
+                 if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
+@@ -291,6 +330,8 @@
+                 post(hm, pmode);
+                 const size_t off = (size_t)mj[m] * W1_ROWS + (size_t)bb * P1_BLK;
+                 std::memcpy(a_buf.data() + off, hm, sizeof(float) * P1_BLK);
++                // With even chunks this thread owns both halves of an activation block.
++                if(shared && m1>1 && (bb&1)) xe_quant(a_buf.data()+off-128,1,hidden.data()+off/256);
+                 if (use_q) q2.quant(hm, P1_BLK, off, s3perm);
+             }
+         }
+@@ -300,6 +341,22 @@
+         const int* mj = mem.data() + ustart[(size_t)u];
+         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+         const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
++        if(iq_arena && nu<=32 && fw2[u]){
++            const Q8KBlk* q[UMAX];float* dst[UMAX];const float* in[UMAX];
++            for(int m=0;m<M;++m){
++                int j=mj[m];dst[m]=jobs[j].y+r0;
++                if(shared)q[m]=hidden.data()+16*j;else in[m]=a_buf.data()+4096*j;
++            }
++            if(shared)iq_fast(j0.c2,fw2[u],16,r0,nr,q,M,dst);
++            else iq_raw(j0.c2,fw2[u],16,r0,nr,in,M,dst);
++            return;
++        }
++        if(shared){
++            const Q8KBlk* q[UMAX];float* dst[UMAX];
++            for(int m=0;m<M;++m){q[m]=hidden.data()+16*mj[m];dst[m]=jobs[mj[m]].y+r0;}
++            xe_rows(j0.c2,w2_base,16,r0,nr,q,M,dst);
++            return;
++        }
+         if (M == 1) {
+             const int j = mj[0];
+             if (use_q && !is_gguf_iq_code(j0.c2))
+@@ -325,6 +382,17 @@
+         if (it < n1) {
+             const int u = it / i1, b = it % i1;
+             w1_blocks(u, b * m1, m1);
++            if(shared && m1==1){
++                // Atomic release/acquire hands the first 128 values to the second finisher.
++                // W2 still waits on p1_left, so no reader can observe an incomplete block.
++                const uint32_t old=ready[u].bits.fetch_or(1u<<b,std::memory_order_acq_rel);
++                if(old & (1u<<(b^1))){
++                    for(int m=0;m<ulen[u];++m){
++                        int j=mem[ustart[u]+m],off=j*16+(b>>1);
++                        xe_quant(a_buf.data()+off*256,1,hidden.data()+off);
++                    }
++                }
++            }
+             p1_left[u].fetch_sub(1, std::memory_order_release);
+         } else {
+             const int k = it - n1;
+@@ -394,6 +462,12 @@
+     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
+     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
+     for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
++    if (std::getenv("LAB_PIN") && I.nthreads<=24) {
++        for(int i=0;i<I.nthreads;i++) {
++            cpu_set_t c; CPU_ZERO(&c); CPU_SET(i,&c);
++            if(pthread_setaffinity_np(i?I.workers[i-1].native_handle():pthread_self(),sizeof(c),&c))std::abort();
++        }
++    }
+ }
+ 
+ NcxCpuExpertPool::~NcxCpuExpertPool() {
+@@ -445,6 +519,62 @@
+ bool NcxCpuExpertPool::int8() const { return p_->use_q; }
+ void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
+ 
++void NcxCpuExpertPool::iq_prepare(const NcxCpuExpertJob* jobs, int count,int split){
++    Impl& I=*p_;
++    if (!std::getenv("IQ_RANK") && (!std::getenv("IQ_RAM_MIB") || std::atoi(std::getenv("IQ_RAM_MIB"))<=0)) return;
++    I.fast.reserve(count*2);
++    for(int j=0;j<count;++j) I.fast.emplace(jobs[j].slab,Impl::Fast{j});
++    fprintf(stderr,"[iq] experts=%d split=%d\n",count,split);
++// The original pinned slabs remain the source of all GPU transfers.
++// Host-only cache. The secondary order runs from the coldest seeded GPU slots.
++    if(!count || std::strcmp(I.isa_name,"avx2") || I.use_q) return;
++    constexpr size_t blocks=12288, stripe=blocks*144, MiB=1ull<<20;
++    auto readopt=[](const char* key,int alt){auto* s=std::getenv(key);return s?std::atoi(s):alt;};
++    int limit=std::clamp(readopt("IQ_RAM_MIB",0),0,12288);
++    if(limit<=0)return;
++    FILE* fp=fopen("/proc/meminfo","r");
++    long avail=0;char line[256];
++    if(fp){while(fgets(line,sizeof(line),fp))if(sscanf(line,"MemAvailable: %ld kB",&avail)==1)break;fclose(fp);}
++    limit=std::min<long>(limit,std::max<long>(0,avail/1024-10240));
++    if(!limit)return;
++    struct Part {int key,idx,side;};
++    std::vector<Part> parts;
++    int side=readopt("IQ_SIDE",3);
++    for(int j=0;j<count;++j)for(int w=0;w<2;w++){
++        int code=w?jobs[j].c2:jobs[j].c1;
++        if((code!=36 && code!=37)||!(side&(1<<w)))continue;
++        int priority=j<split?j:(j-split)+3000;
++        parts.push_back({priority,j,w});
++    }
++    std::stable_sort(parts.begin(),parts.end(),[](auto a,auto b){return a.key<b.key;});
++    size_t take=std::min(parts.size(),limit*MiB/stripe);
++    if(!take)return;
++    size_t bytes=take*stripe;
++    auto *arena=(uint8_t*)mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
++    if(arena==MAP_FAILED){fprintf(stderr,"[iq] memory fallback\n");return;}
++    madvise(arena,bytes,MADV_NOHUGEPAGE);
++    I.iq_arena=arena; I.iq_bytes=bytes;
++    int n1=0,n2=0,n36=0,n37=0;
++    for(size_t i=0;i<take;i++){
++        auto a=parts[i];auto& r=I.fast.at(jobs[a.idx].slab);
++        if(a.side){r.w2=arena+i*stripe;++n2;}else{r.w1=arena+i*stripe;++n1;}
++        if((a.side?jobs[a.idx].c2:jobs[a.idx].c1)==36)n36++;else n37++;
++    }
++    auto t0=I.tick();
++    int nt=std::min(12,I.nthreads);
++    std::vector<std::thread> builders;
++    for(int t=0;t<nt;t++)builders.emplace_back([&,t]{
++        cpu_set_t c;CPU_ZERO(&c);CPU_SET(t,&c);pthread_setaffinity_np(pthread_self(),sizeof(c),&c);
++        for(size_t i=t*take/nt;i<(t+1)*take/nt;i++){
++            auto a=parts[i];
++            const auto& job=jobs[a.idx];
++            const auto* src=a.side?(job.w2_ptr?job.w2_ptr:job.slab+job.w2off):job.slab;
++            iq_pack(a.side?job.c2:job.c1,src,arena+i*stripe,blocks);
++        }
++    });
++    for(auto& th:builders)th.join();
++    fprintf(stderr,"[iq] cache=%.1f MiB W1=%d W2=%d XXS=%d S=%d built_ms=%.1f\n",bytes/double(MiB),n1,n2,n36,n37,(I.tick()-t0)/1e6);
++}
+ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
+     Impl& I = *p_;
+     if (I.pending) I.finish();
+@@ -454,6 +584,7 @@
+         submit(jobs + (1 << 20), n - (1 << 20));
+         return;
+     }
++    if(I.count_xe) I.lastns=I.tick();
+     // Units: group jobs on the same slab (stable by job order), at most UMAX per unit
+     I.mem.clear();
+     I.ustart.clear();
+@@ -485,6 +616,22 @@
+         for (int c : {2, 3, 4, 6, 8, 12})
+             if (nu * (P2_ITEMS / c) >= want) I.m2 = c;
+     }
++    I.shared=I.xe_on && !I.whole && !I.use_q && !std::strcmp(I.isa_name,"avx2");
++    for(int j=0;I.shared && j<n;++j)
++        if(jobs[j].c1<31 || jobs[j].c1>40 || jobs[j].c2<31 || jobs[j].c2>40) I.shared=false;
++    I.shared=I.shared && n>=I.min_jobs && nu<=32;
++    if(!I.fast.empty() && nu<=32)for(int k=0;k<nu;++k){
++        I.fw1[k]=nullptr; I.fw2[k]=nullptr;
++        int j=I.mem[I.ustart[k]];
++        auto it=I.fast.find(jobs[j].slab);
++        if(it==I.fast.end())continue;
++        auto& f=it->second;
++        I.fw1[k]=f.w1;I.fw2[k]=f.w2;
++        ++I.rank_counts[std::min(f.rank/512,31)];++I.lookup;
++        I.h1+=f.w1!=nullptr;I.h2+=f.w2!=nullptr;
++    }
++    if(I.shared && I.wide) I.m1=std::max(2,I.m1);
++    if(I.shared && I.m1==1)for(int u=0;u<nu;u++)I.ready[u].bits.store(0,std::memory_order_relaxed);
+     I.i1 = P1_ITEMS / I.m1;
+     I.i2 = P2_ITEMS / I.m2;
+     const int total = I.whole ? nu : nu * (I.i1 + I.i2);
+@@ -537,6 +684,17 @@
+             I.q1idx[(size_t)j] = found;
+         }
+     }
++    if(I.shared){
++        I.inputs.resize(size_t(n)*3);I.hidden.resize(size_t(n)*16);
++        for(int j=0;j<n;++j) xe_quant(I.x1[j],3,I.inputs.data()+3*j);
++    }
++    if(I.count_xe){
++        I.counts[std::min(n,63)]++;
++        I.rows+=n;
++        for(int j=0;j<n;j++)I.codec[jobs[j].c1&63][jobs[j].c2&63]++;
++        for(int m:I.ulen)I.msize[m]++;
++        I.q1blocks+=n*I.i1*3; I.q2blocks+=n*I.i2*16;
++    }
+     I.done.store(0, std::memory_order_relaxed);
+     I.total_items = total;
+     I.pending = true;
+@@ -546,7 +704,23 @@
+ }
+ 
+ void NcxCpuExpertPool::wait() {
+-    if (p_->pending) p_->finish();
++    if(!p_->pending)return;
++    auto& I=*p_;
++    if(!I.count_xe){I.finish();return;}
++    uint64_t pre=I.tick();
++    I.finish();
++    I.waitns+=I.tick()-pre;
++    I.submitns+=pre-I.lastns;
++    if((++I.ncall%4096)==0) {
++        if(!I.fast.empty()){fprintf(stderr,"[iq] calls=%lu w1=%lu w2=%lu bins",I.lookup,I.h1,I.h2);
++            for(auto v:I.rank_counts)fprintf(stderr," %lu",v);
++            fprintf(stderr,"\n");}
++        fprintf(stderr,"[xe] calls=%lu jobs=%lu wait_us=%lu before_wait_us=%lu old_q1=%lu old_q2=%lu", I.ncall,I.rows,I.waitns/1000,I.submitns/1000,I.q1blocks,I.q2blocks);
++        for(int c=0;c<64;c++)for(int k=0;k<64;k++)if(I.codec[c][k])fprintf(stderr," c%d_%d=%lu",c,k,I.codec[c][k]);
++        for(int m=1;m<=8;m++)if(I.msize[m])fprintf(stderr," m%d=%lu",m,I.msize[m]);
++        for(int m=1;m<64;m++)if(I.counts[m])fprintf(stderr," b%d=%lu",m,I.counts[m]);
++        fprintf(stderr,"\n");
++    }
+ }
+ 
+ void NcxCpuExpertPool::run(const NcxCpuExpertJob* jobs, int n) {
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert.hpp b/engine/src/nemochonk/ncx/ncx_cpu_expert.hpp
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert.hpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert.hpp
+@@ -39,6 +39,7 @@
+     // until wait(). A new submit()/run() first completes a pending batch. run() == submit() + wait().
+     void submit(const NcxCpuExpertJob* jobs, int n);
+     void wait();
++    void iq_prepare(const NcxCpuExpertJob* jobs, int count, int split);
+     int threads() const;
+     const char* isa() const;  // "avx512", "avx2" or "scalar"
+     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_iq_avx2.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_iq_avx2.cpp
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_iq_avx2.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_iq_avx2.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // ncx_cpu_expert_iq_avx2.cpp - Cleanroom AVX2+FMA+F16C integer Q8_K CPU expert kernels for GGUF IQ1_M..Q8_0.
+ // Supports both M=1 (2 rows in parallel sharing activation loads) and M>1 (multi-RHS sharing weight decodes),
+ // with ReLU^2 zero-block skipping (nz32) for W2. Zero static constructors; runtime-dispatched only after cpu_has("avx2").
+@@ -85,13 +86,11 @@
+                 nz32 |= static_cast<uint8_t>(1u << ib);
+                 nz64 |= static_cast<uint8_t>(1u << (ib >> 1));
+             }
+-            // Compute 4 x 8-element sums using sad/maddubs-free sign-extended horizontal sum
+-            // Or simply sum q0,q1,q2,q3 via hadd_epi32 (already in registers!)
+-            __m256i s01 = _mm256_hadd_epi32(q0, q1);   // lo:[q0_01, q0_23, q1_01, q1_23], hi:[q0_45, q0_67, q1_45, q1_67]
+-            __m256i s23 = _mm256_hadd_epi32(q2, q3);
+-            __m256i s0123 = _mm256_hadd_epi32(s01, s23); // lo:[q0_0..3, q1_0..3, q2_0..3, q3_0..3], hi:[q0_4..7, q1_4..7, q2_4..7, q3_4..7]
+-            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
+-            __m128i s4_16 = _mm_packs_epi32(s4, zero128);
++            // Combine eight int8 values at a time in the final, permuted lane order.
++            const auto v2 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), qv);
++            const auto v4 = _mm256_madd_epi16(v2, ones16);
++            const auto s4 = _mm_hadd_epi32(_mm256_castsi256_si128(v4), _mm256_extracti128_si256(v4,1));
++            const auto s4_16 = _mm_packs_epi32(s4, zero128);
+             std::memcpy(b.bsums8 + ib * 4, &s4_16, 8);
+         }
+         (void)ones16;
+@@ -250,6 +249,23 @@
+             _mm_prefetch(reinterpret_cast<const char*>(sb + 2048), _MM_HINT_T0);
+             __m256i acci[M];
+             for (int m = 0; m < M; ++m) acci[m] = _mm256_setzero_si256();
++            if constexpr(M==1 && (CODE==DC_IQ3_S || CODE==DC_IQ3_XXS)){
++                if (any_nz==255){
++                    __m256i sums[2]={_mm256_setzero_si256(),_mm256_setzero_si256()};
++                    #pragma GCC unroll 2
++                    for(int i=0;i<8;i++){
++                        __m256i g,sgn,sc;
++                        Dec::decode(sb,i,g,sgn,sc);
++                        auto v=_mm256_load_si256((const __m256i*)(qx[0][s].qs+32*i));
++                        auto p=_mm256_maddubs_epi16(g,_mm256_sign_epi8(v,sgn));
++                        sums[i&1]=_mm256_add_epi32(sums[i&1],_mm256_madd_epi16(p,sc));
++                    }
++                    float d=h2f_avx2(iq_u16(sb))*Dec::K;
++                    auto acc=_mm256_add_epi32(sums[0],sums[1]);
++                    accf[0]=_mm256_fmadd_ps(_mm256_set1_ps(d*qx[0][s].d),_mm256_cvtepi32_ps(acc),accf[0]);
++                    continue;
++                }
++            }
+             for (int ib = 0; ib < 8; ++ib) {
+                 const uint8_t bit = static_cast<uint8_t>(1u << ib);
+                 if (!(any_nz & bit)) continue;
+@@ -499,6 +515,139 @@
+ 
+ }  // namespace
+ 
++// Per CPU matrix, preserve the original IQ3 levels and scale without rounding.
++// Two neighbouring 32-weight groups share one YMM. Keep eight reduction lanes.
++template<int C>
++static void iq_pack_one(const uint8_t* src,uint8_t* dst,int blocks) {
++    constexpr int stride=IqDec32Avx2<C>::SBB;
++    for(int b=0;b<blocks;b++,src+=stride,dst+=144) {
++        float d=h2f_avx2(iq_u16(src))*IqDec32Avx2<C>::K;
++        std::memcpy(dst,&d,4);
++        for(int i=0;i<8;i+=2){
++            __m256i g[2],sg[2],sc,idx[2];
++            for(int j=0;j<2;j++){
++                IqDec32Avx2<C>::decode(src,i+j,g[j],sg[j],sc);
++                dst[4+i+j]=uint8_t(_mm256_extract_epi16(sc,0));
++                auto m=_mm256_and_si256(_mm256_srli_epi16(g[j],C==DC_IQ3_S?1:3),_mm256_set1_epi8(7));
++                idx[j]=_mm256_or_si256(m,_mm256_and_si256(sg[j],_mm256_set1_epi8(8)));
++            }
++            _mm256_storeu_si256((__m256i*)(dst+16+i*16),_mm256_or_si256(idx[0],_mm256_slli_epi16(idx[1],4)));
++        }
++    }
++}
++void iq_pack(int c,const uint8_t* src,uint8_t* dst,int blocks){
++    if(c==DC_IQ3_S)iq_pack_one<DC_IQ3_S>(src,dst,blocks);
++    else if(c==DC_IQ3_XXS)iq_pack_one<DC_IQ3_XXS>(src,dst,blocks);
++    else std::abort();
++}
++template<int M>
++static void iq_mul(int c,const uint8_t* base,int blocks,int r,int n,const Q8KBlk* const* q,float*const* dst){
++    __m128i lv=c==DC_IQ3_S?
++        _mm_setr_epi8(1,3,5,7,9,11,13,15,-1,-3,-5,-7,-9,-11,-13,-15):
++        _mm_setr_epi8(4,12,20,28,36,44,52,62,-4,-12,-20,-28,-36,-44,-52,-62);
++    __m256i lut=_mm256_broadcastsi128_si256(lv);
++    for(int row=0;row<n;row++){
++        __m256 sum[M];for(int m=0;m<M;m++)sum[m]=_mm256_setzero_ps();
++        const auto* p=base+size_t(r+row)*blocks*144;
++        for(int b=0;b<blocks;b++,p+=144){
++            if constexpr(M==1){if(!q[0][b].nz32)continue;}
++            __m256i acc[M];for(int m=0;m<M;m++)acc[m]=_mm256_setzero_si256();
++            #pragma GCC unroll 4
++            for(int i=0;i<8;i+=2){
++                auto both=_mm256_loadu_si256((const __m256i*)(p+16+i*16));
++                #pragma GCC unroll 2
++                for(int j=0;j<2;j++){
++                    auto idx=_mm256_and_si256(j?_mm256_srli_epi16(both,4):both,_mm256_set1_epi8(15));
++                    auto w=_mm256_shuffle_epi8(lut,idx);
++                    auto scale=_mm256_set1_epi16(p[4+i+j]);
++                    for(int m=0;m<M;m++){
++                        auto v=_mm256_load_si256((const __m256i*)(q[m][b].qs+(i+j)*32));
++                        auto dot=_mm256_maddubs_epi16(_mm256_abs_epi8(v),_mm256_sign_epi8(w,v));
++                        acc[m]=_mm256_add_epi32(acc[m],_mm256_madd_epi16(dot,scale));
++                    }
++                }
++            }
++            float d;std::memcpy(&d,p,4);
++            for(int m=0;m<M;m++)if(q[m][b].nz32)
++                sum[m]=_mm256_fmadd_ps(_mm256_set1_ps(d*q[m][b].d),_mm256_cvtepi32_ps(acc[m]),sum[m]);
++        }
++        for(int m=0;m<M;m++)dst[m][row]=hsum8_ps(sum[m]);
++    }
++}
++void iq_fast(int c,const uint8_t* base,int blocks,int r,int n,const Q8KBlk* const* q,int m,float*const* dst){
++    for(int k=0;k<m;k+=4){
++        switch(std::min(m-k,4)){
++        case 1:iq_mul<1>(c,base,blocks,r,n,q+k,dst+k);break;
++        case 2:iq_mul<2>(c,base,blocks,r,n,q+k,dst+k);break;
++        case 3:iq_mul<3>(c,base,blocks,r,n,q+k,dst+k);break;
++        default:iq_mul<4>(c,base,blocks,r,n,q+k,dst+k);break;
++        }
++    }
++}
++void iq_raw(int c,const uint8_t* base,int blocks,int r,int n,const float*const* x,int m,float*const* dst){
++    alignas(64) Q8KBlk data[4][16];
++    const Q8KBlk* q[4];
++    for(int k=0;k<m;k+=4){
++        int count=std::min(m-k,4);
++        for(int j=0;j<count;j++){quantize_q8k_avx2(x[j+k],blocks,data[j]);q[j]=data[j];}
++        iq_fast(c,base,blocks,r,n,q,count,dst+k);
++    }
++}
++// Single RHS fast path for the two frequent 3-bit formats on this server.
++// Keep the original integer reductions, FMA order and zero masks.
++template<int C>
++static void xe_gather(const uint8_t* base,int blocks,int r,int n,const Q8KBlk* x,float* y){
++    constexpr int bytes=IqDec32Avx2<C>::SBB;
++    for(int row=0;row<n;row++){
++        __m256 sum=_mm256_setzero_ps();
++        const auto *w=base+(size_t)(r+row)*blocks*bytes;
++        for(int b=0;b<blocks;b++,w+=bytes){
++            if(!x[b].nz32)continue;
++            __m256i acc=_mm256_setzero_si256();
++            for(int i=0;i<8;i++){
++                if(!(x[b].nz32 & (1u<<i)))continue;
++                const auto q=_mm_loadl_epi64((const __m128i*)(w+2+8*i));
++                __m256i g,sign,scale;
++                if constexpr(C==DC_IQ3_S){
++                    const auto h=_mm_cvtsi64_si128(kHiSpreadIq.iq3s[w[66+i]]);
++                    auto idx=_mm256_cvtepu16_epi32(_mm_unpacklo_epi8(q,h));
++                    g=_mm256_i32gather_epi32((const int*)iqtab::iq3s_grid,idx,4);
++                    sign=sgn_vec_at(w+74+4*i);
++                    scale=_mm256_loadu_si256((const __m256i*)kScaleVecsIq.s32[(w[106+(i>>1)]>>((i&1)*4))&15]);
++                }else{
++                    auto idx=_mm256_cvtepu8_epi32(q);
++                    g=_mm256_i32gather_epi32((const int*)iqtab::iq3xxs_grid,idx,4);
++                    unsigned a=iq_u32(w+66+4*i);
++                    sign=_mm256_set_epi64x(kEvenSignsIq.vec[(a>>21)&127],kEvenSignsIq.vec[(a>>14)&127],kEvenSignsIq.vec[(a>>7)&127],kEvenSignsIq.vec[a&127]);
++                    scale=_mm256_loadu_si256((const __m256i*)kScaleVecsIq.s32[a>>28]);
++                }
++                auto v=_mm256_load_si256((const __m256i*)(x[b].qs+32*i));
++                auto p=_mm256_maddubs_epi16(g,_mm256_sign_epi8(v,sign));
++                acc=_mm256_add_epi32(acc,_mm256_madd_epi16(p,scale));
++            }
++            float d=h2f_avx2(iq_u16(w))*IqDec32Avx2<C>::K;
++            sum=_mm256_fmadd_ps(_mm256_set1_ps(d*x[b].d),_mm256_cvtepi32_ps(acc),sum);
++        }
++        y[row]=hsum8_ps(sum);
++    }
++}
++
++// The exact existing activation format, built once per 256 inputs.
++void xe_quant(const float* x,int blocks,Q8KBlk* out){quantize_q8k_avx2(x,blocks,out);}
++void xe_rows(int code, const uint8_t* base,int blocks,int r,int n,const Q8KBlk* const* qp,int m,float*const* dst){
++    static int mode = std::getenv("XE_GATHER") ? std::atoi(std::getenv("XE_GATHER")) : 0;
++    if(m==1 && (mode&1) && code==DC_IQ3_S) return xe_gather<DC_IQ3_S>(base,blocks,r,n,qp[0],dst[0]);
++    if(m==1 && (mode&2) && code==DC_IQ3_XXS) return xe_gather<DC_IQ3_XXS>(base,blocks,r,n,qp[0],dst[0]);
++    for(int k=0;k<m;k+=4){
++        switch(std::min(m-k,4)){
++        case 1: dispatch_iq_m_avx2<1>(code,base,blocks,r,n,qp+k,dst+k);break;
++        case 2: dispatch_iq_m_avx2<2>(code,base,blocks,r,n,qp+k,dst+k);break;
++        case 3: dispatch_iq_m_avx2<3>(code,base,blocks,r,n,qp+k,dst+k);break;
++        default:dispatch_iq_m_avx2<4>(code,base,blocks,r,n,qp+k,dst+k);break;
++        }
++    }
++}
++
+ void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out) {
+     const int nsb = K >> 8;
+     if ((K & 255) != 0 || nsb <= 0 || nsb > 32) return;
+diff --git a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
+--- a/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
++++ b/engine/src/nemochonk/ncx/ncx_gdp_prefill.cuh
+@@ -276,6 +276,372 @@
+     head_state4[(size_t)(dv0 + wid * 2) * 32 + lane] = s0;
+     head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane] = s1;
+ }
++
++#if !defined(STRATA_USE_HIP)
++__global__ void __launch_bounds__(128, 2) k_sm70_scan_8(
++    const __nv_bfloat16* __restrict__ fused,
++    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
++    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
++    int T, int H, float decay_lower_bound) {
++    const int h = blockIdx.x;
++    const int dv0 = blockIdx.y * 8;
++    const int tid = threadIdx.x;
++    const int wid = tid >> 5;
++    const int lane = tid & 31;
++
++    __shared__ __align__(16) float sK[24][128];
++    __shared__ __align__(16) float sQ[8][128];
++    __shared__ float sG[24][25];
++    __shared__ float sAQ[8][25];
++    __shared__ float sV[24][9];
++    __shared__ float sSK[8][25];
++    __shared__ float sSQ[8][9];
++    __shared__ float sU[8][25];
++    __shared__ float s_beta[24];
++    __shared__ float s_gp[8];
++    __shared__ float s_ge[8];
++    __shared__ float s_gr[8][8];
++
++    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
++    float4 s0 = head_state4[(size_t)(dv0 + wid * 2) * 32 + lane];
++    float4 s1 = head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane];
++
++    const float neg_exp_a = -expf(A_log[h]);
++    const float bias_h = dt_bias[h];
++    const float q_scale = rsqrtf(128.0f);
++
++    for (int t0 = 0; t0 < T; t0 += 8) {
++        const int tc = min(8, T - t0);
++        const int mc = tc * 3;
++
++        // 1. Load & L2-normalize K[0..mc-1], Q[0..tc-1], V[0..mc-1][0..7], beta[0..mc-1], g[0..tc-1]
++        for (int idx = wid; idx < 32; idx += 4) {
++            if (idx < 24) {
++                if (idx < mc) {
++                    const int tl = idx / 3;
++                    const int u = idx - tl * 3;
++                    const __nv_bfloat16* row = fused + (size_t)(t0 + tl) * FUSED_STRIDE;
++                    const float4 kv = ld_bf16x4(row + K_OFF + (h * 3 + u) * 128 + lane * 4);
++                    const float ksq = wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
++                    const float kinv = rsqrtf(ksq + 1e-6f);
++                    *reinterpret_cast<float4*>(&sK[idx][lane * 4]) = make_float4(kv.x * kinv, kv.y * kinv, kv.z * kinv, kv.w * kinv);
++                    if (lane < 8) {
++                        sV[idx][lane] = bf2f_u(row[V_OFF + (h * 3 + u) * 64 + dv0 + lane]);
++                    }
++                    if (lane == 0) {
++                        s_beta[idx] = sigmoid_f(bf2f_u(row[B_OFF + h * 3 + u]));
++                    }
++                }
++            } else {
++                const int ql = idx - 24;
++                if (ql < tc) {
++                    const __nv_bfloat16* row = fused + (size_t)(t0 + ql) * FUSED_STRIDE;
++                    const float4 qv = ld_bf16x4(row + Q_OFF + h * 128 + lane * 4);
++                    const float qsq = wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
++                    const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
++                    *reinterpret_cast<float4*>(&sQ[ql][lane * 4]) = make_float4(qv.x * qinv, qv.y * qinv, qv.z * qinv, qv.w * qinv);
++                }
++            }
++        }
++        if (tid < 8) {
++            float g_val = 1.0f;
++            if (tid < tc) {
++                const float d_in = bf2f_u(fused[(size_t)(t0 + tid) * FUSED_STRIDE + D_OFF + h]) + bias_h;
++                g_val = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
++            }
++            s_gp[tid] = g_val;
++        }
++        __syncthreads();
++
++        if (tid < 8) {
++            float f = 1.0f;
++            for (int b = tid; b >= 0; --b) {
++                s_gr[tid][b] = f;
++                f *= s_gp[b];
++            }
++            s_ge[tid] = f;
++        }
++        __syncthreads();
++        if (tid < 8) {
++            const float gp_t = s_ge[tid];
++            s_gp[tid] = gp_t;
++            s_ge[tid] = (tid < tc) ? s_gr[tc - 1][tid] : 1.0f;
++        }
++        __syncthreads();
++
++        // 2a. State projections S_0 @ K[0..mc-1] and S_0 @ Q[0..tc-1]
++        for (int i = 0; i < mc; ++i) {
++            const float4 k4 = *reinterpret_cast<const float4*>(&sK[i][lane * 4]);
++            const float d0 = wsum32(s0.x * k4.x + s0.y * k4.y + s0.z * k4.z + s0.w * k4.w);
++            const float d1 = wsum32(s1.x * k4.x + s1.y * k4.y + s1.z * k4.z + s1.w * k4.w);
++            if (lane == 0) {
++                sSK[wid * 2 + 0][i] = d0;
++                sSK[wid * 2 + 1][i] = d1;
++            }
++        }
++        for (int q = 0; q < tc; ++q) {
++            const float4 q4 = *reinterpret_cast<const float4*>(&sQ[q][lane * 4]);
++            const float d0 = wsum32(s0.x * q4.x + s0.y * q4.y + s0.z * q4.z + s0.w * q4.w);
++            const float d1 = wsum32(s1.x * q4.x + s1.y * q4.y + s1.z * q4.z + s1.w * q4.w);
++            if (lane == 0) {
++                sSQ[wid * 2 + 0][q] = d0;
++                sSQ[wid * 2 + 1][q] = d1;
++            }
++        }
++
++        // 2b. Key-Key strictly lower-triangular Gram sG[i][j] (j < i) and Query-Key causal Gram sAQ[q][j] (j < 3*(q+1))
++        for (int i = 1; i < mc; ++i) {
++            const float4 ki = *reinterpret_cast<const float4*>(&sK[i][lane * 4]);
++            const int ti = i / 3;
++            for (int j = wid; j < i; j += 4) {
++                const float4 kj = *reinterpret_cast<const float4*>(&sK[j][lane * 4]);
++                const float dot = wsum32(ki.x * kj.x + ki.y * kj.y + ki.z * kj.z + ki.w * kj.w);
++                if (lane == 0) sG[i][j] = dot * s_gr[ti][j / 3];
++            }
++        }
++        for (int q = 0; q < tc; ++q) {
++            const float4 qq = *reinterpret_cast<const float4*>(&sQ[q][lane * 4]);
++            const int jend = 3 * (q + 1);
++            for (int j = wid; j < jend; j += 4) {
++                const float4 kj = *reinterpret_cast<const float4*>(&sK[j][lane * 4]);
++                const float dot = wsum32(qq.x * kj.x + qq.y * kj.y + qq.z * kj.z + qq.w * kj.w);
++                if (lane == 0) sAQ[q][j] = dot * s_gr[q][j / 3];
++            }
++        }
++        __syncthreads();
++
++        // A warp owns two channels. Lanes 0..23 solve the causal updates,
++        // lanes 24..31 accumulate the corresponding eight outputs.
++        const bool key = lane < mc;
++        const int qidx = lane - 24;
++        const bool query = lane >= 24 && qidx < tc;
++        float a0=0, a1=0, beta=0, val0=0, val1=0;
++        if (key) {
++            a0=s_gp[lane/3]*sSK[2*wid][lane];
++            a1=s_gp[lane/3]*sSK[2*wid+1][lane];
++            beta=s_beta[lane];val0=sV[lane][2*wid];val1=sV[lane][2*wid+1];
++        } else if (query) {
++            a0=s_gp[qidx]*sSQ[2*wid][qidx];
++            a1=s_gp[qidx]*sSQ[2*wid+1][qidx];
++        }
++        const int stop=key?lane:(query?(qidx+1)*3:0);
++        #pragma unroll 4
++        for(int j=0;j<mc;++j){
++            float gval=0;
++            if(j<stop) gval=key?sG[lane][j]:sAQ[qidx][j];
++            float b0=__shfl_sync(0xffffffffu,beta*(val0-a0),j);
++            float b1=__shfl_sync(0xffffffffu,beta*(val1-a1),j);
++            if(j==lane){
++                sU[2*wid][j]=b0*s_ge[j/3];
++                sU[2*wid+1][j]=b1*s_ge[j/3];
++            }
++            if(j<stop){a0=fmaf(gval,b0,a0);a1=fmaf(gval,b1,a1);}
++        }
++        if(query){
++            auto dst=out+((size_t)(t0+qidx)*H+h)*64+dv0+2*wid;
++            dst[0]=f2bf_u(a0);dst[1]=f2bf_u(a1);
++        }
++        __syncwarp();
++        // 4. Batched rank-24 state update (pure register FMA)
++        const float g_tot = s_gp[tc - 1];
++        s0.x *= g_tot; s0.y *= g_tot; s0.z *= g_tot; s0.w *= g_tot;
++        s1.x *= g_tot; s1.y *= g_tot; s1.z *= g_tot; s1.w *= g_tot;
++        for (int i = 0; i < mc; ++i) {
++            const float4 k4 = *reinterpret_cast<const float4*>(&sK[i][lane * 4]);
++            const float w0 = sU[wid * 2 + 0][i];
++            const float w1 = sU[wid * 2 + 1][i];
++            s0.x = fmaf(w0, k4.x, s0.x); s0.y = fmaf(w0, k4.y, s0.y); s0.z = fmaf(w0, k4.z, s0.z); s0.w = fmaf(w0, k4.w, s0.w);
++            s1.x = fmaf(w1, k4.x, s1.x); s1.y = fmaf(w1, k4.y, s1.y); s1.z = fmaf(w1, k4.z, s1.z); s1.w = fmaf(w1, k4.w, s1.w);
++        }
++        __syncthreads();
++    }
++
++    head_state4[(size_t)(dv0 + wid * 2) * 32 + lane] = s0;
++    head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane] = s1;
++}
++__global__ void __launch_bounds__(256, 2) k_sm70_scan_16(
++    const __nv_bfloat16* __restrict__ fused,
++    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
++    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
++    int T, int H, float decay_lower_bound) {
++    const int h = blockIdx.x;
++    const int dv0 = blockIdx.y * 16;
++    const int tid = threadIdx.x;
++    const int wid = tid >> 5;
++    const int lane = tid & 31;
++
++    __shared__ __align__(16) float sK[24][128];
++    __shared__ __align__(16) float sQ[8][128];
++    __shared__ float sG[24][25];
++    __shared__ float sAQ[8][25];
++    __shared__ float sV[24][17];
++    __shared__ float sSK[16][25];
++    __shared__ float sSQ[16][9];
++    __shared__ float sU[16][25];
++    __shared__ float s_beta[24];
++    __shared__ float s_gp[8];
++    __shared__ float s_ge[8];
++    __shared__ float s_gr[8][8];
++
++    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
++    float4 s0 = head_state4[(size_t)(dv0 + wid * 2) * 32 + lane];
++    float4 s1 = head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane];
++
++    const float neg_exp_a = -expf(A_log[h]);
++    const float bias_h = dt_bias[h];
++    const float q_scale = rsqrtf(128.0f);
++
++    for (int t0 = 0; t0 < T; t0 += 8) {
++        const int tc = min(8, T - t0);
++        const int mc = tc * 3;
++
++        // 1. Load & L2-normalize K[0..mc-1], Q[0..tc-1], V[0..mc-1][0..7], beta[0..mc-1], g[0..tc-1]
++        for (int idx = wid; idx < 32; idx += 8) {
++            if (idx < 24) {
++                if (idx < mc) {
++                    const int tl = idx / 3;
++                    const int u = idx - tl * 3;
++                    const __nv_bfloat16* row = fused + (size_t)(t0 + tl) * FUSED_STRIDE;
++                    const float4 kv = ld_bf16x4(row + K_OFF + (h * 3 + u) * 128 + lane * 4);
++                    const float ksq = wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
++                    const float kinv = rsqrtf(ksq + 1e-6f);
++                    *reinterpret_cast<float4*>(&sK[idx][lane * 4]) = make_float4(kv.x * kinv, kv.y * kinv, kv.z * kinv, kv.w * kinv);
++                    if (lane < 16) {
++                        sV[idx][lane] = bf2f_u(row[V_OFF + (h * 3 + u) * 64 + dv0 + lane]);
++                    }
++                    if (lane == 0) {
++                        s_beta[idx] = sigmoid_f(bf2f_u(row[B_OFF + h * 3 + u]));
++                    }
++                }
++            } else {
++                const int ql = idx - 24;
++                if (ql < tc) {
++                    const __nv_bfloat16* row = fused + (size_t)(t0 + ql) * FUSED_STRIDE;
++                    const float4 qv = ld_bf16x4(row + Q_OFF + h * 128 + lane * 4);
++                    const float qsq = wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
++                    const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
++                    *reinterpret_cast<float4*>(&sQ[ql][lane * 4]) = make_float4(qv.x * qinv, qv.y * qinv, qv.z * qinv, qv.w * qinv);
++                }
++            }
++        }
++        if (tid < 8) {
++            float g_val = 1.0f;
++            if (tid < tc) {
++                const float d_in = bf2f_u(fused[(size_t)(t0 + tid) * FUSED_STRIDE + D_OFF + h]) + bias_h;
++                g_val = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
++            }
++            s_gp[tid] = g_val;
++        }
++        __syncthreads();
++
++        if (tid < 8) {
++            float f = 1.0f;
++            for (int b = tid; b >= 0; --b) {
++                s_gr[tid][b] = f;
++                f *= s_gp[b];
++            }
++            s_ge[tid] = f;
++        }
++        __syncthreads();
++        if (tid < 8) {
++            const float gp_t = s_ge[tid];
++            s_gp[tid] = gp_t;
++            s_ge[tid] = (tid < tc) ? s_gr[tc - 1][tid] : 1.0f;
++        }
++        __syncthreads();
++
++        // 2a. State projections S_0 @ K[0..mc-1] and S_0 @ Q[0..tc-1]
++        for (int i = 0; i < mc; ++i) {
++            const float4 k4 = *reinterpret_cast<const float4*>(&sK[i][lane * 4]);
++            const float d0 = wsum32(s0.x * k4.x + s0.y * k4.y + s0.z * k4.z + s0.w * k4.w);
++            const float d1 = wsum32(s1.x * k4.x + s1.y * k4.y + s1.z * k4.z + s1.w * k4.w);
++            if (lane == 0) {
++                sSK[wid * 2 + 0][i] = d0;
++                sSK[wid * 2 + 1][i] = d1;
++            }
++        }
++        for (int q = 0; q < tc; ++q) {
++            const float4 q4 = *reinterpret_cast<const float4*>(&sQ[q][lane * 4]);
++            const float d0 = wsum32(s0.x * q4.x + s0.y * q4.y + s0.z * q4.z + s0.w * q4.w);
++            const float d1 = wsum32(s1.x * q4.x + s1.y * q4.y + s1.z * q4.z + s1.w * q4.w);
++            if (lane == 0) {
++                sSQ[wid * 2 + 0][q] = d0;
++                sSQ[wid * 2 + 1][q] = d1;
++            }
++        }
++
++        // 2b. Key-Key strictly lower-triangular Gram sG[i][j] (j < i) and Query-Key causal Gram sAQ[q][j] (j < 3*(q+1))
++        for (int i = 1; i < mc; ++i) {
++            const float4 ki = *reinterpret_cast<const float4*>(&sK[i][lane * 4]);
++            const int ti = i / 3;
++            for (int j = wid; j < i; j += 8) {
++                const float4 kj = *reinterpret_cast<const float4*>(&sK[j][lane * 4]);
++                const float dot = wsum32(ki.x * kj.x + ki.y * kj.y + ki.z * kj.z + ki.w * kj.w);
++                if (lane == 0) sG[i][j] = dot * s_gr[ti][j / 3];
++            }
++        }
++        for (int q = 0; q < tc; ++q) {
++            const float4 qq = *reinterpret_cast<const float4*>(&sQ[q][lane * 4]);
++            const int jend = 3 * (q + 1);
++            for (int j = wid; j < jend; j += 8) {
++                const float4 kj = *reinterpret_cast<const float4*>(&sK[j][lane * 4]);
++                const float dot = wsum32(qq.x * kj.x + qq.y * kj.y + qq.z * kj.z + qq.w * kj.w);
++                if (lane == 0) sAQ[q][j] = dot * s_gr[q][j / 3];
++            }
++        }
++        __syncthreads();
++
++        // A warp owns two channels. Lanes 0..23 solve the causal updates,
++        // lanes 24..31 accumulate the corresponding eight outputs.
++        const bool key = lane < mc;
++        const int qidx = lane - 24;
++        const bool query = lane >= 24 && qidx < tc;
++        float a0=0, a1=0, beta=0, val0=0, val1=0;
++        if (key) {
++            a0=s_gp[lane/3]*sSK[2*wid][lane];
++            a1=s_gp[lane/3]*sSK[2*wid+1][lane];
++            beta=s_beta[lane];val0=sV[lane][2*wid];val1=sV[lane][2*wid+1];
++        } else if (query) {
++            a0=s_gp[qidx]*sSQ[2*wid][qidx];
++            a1=s_gp[qidx]*sSQ[2*wid+1][qidx];
++        }
++        const int stop=key?lane:(query?(qidx+1)*3:0);
++        #pragma unroll 4
++        for(int j=0;j<mc;++j){
++            float gval=0;
++            if(j<stop) gval=key?sG[lane][j]:sAQ[qidx][j];
++            float b0=__shfl_sync(0xffffffffu,beta*(val0-a0),j);
++            float b1=__shfl_sync(0xffffffffu,beta*(val1-a1),j);
++            if(j==lane){
++                sU[2*wid][j]=b0*s_ge[j/3];
++                sU[2*wid+1][j]=b1*s_ge[j/3];
++            }
++            if(j<stop){a0=fmaf(gval,b0,a0);a1=fmaf(gval,b1,a1);}
++        }
++        if(query){
++            auto dst=out+((size_t)(t0+qidx)*H+h)*64+dv0+2*wid;
++            dst[0]=f2bf_u(a0);dst[1]=f2bf_u(a1);
++        }
++        __syncwarp();
++        // 4. Batched rank-24 state update (pure register FMA)
++        const float g_tot = s_gp[tc - 1];
++        s0.x *= g_tot; s0.y *= g_tot; s0.z *= g_tot; s0.w *= g_tot;
++        s1.x *= g_tot; s1.y *= g_tot; s1.z *= g_tot; s1.w *= g_tot;
++        for (int i = 0; i < mc; ++i) {
++            const float4 k4 = *reinterpret_cast<const float4*>(&sK[i][lane * 4]);
++            const float w0 = sU[wid * 2 + 0][i];
++            const float w1 = sU[wid * 2 + 1][i];
++            s0.x = fmaf(w0, k4.x, s0.x); s0.y = fmaf(w0, k4.y, s0.y); s0.z = fmaf(w0, k4.z, s0.z); s0.w = fmaf(w0, k4.w, s0.w);
++            s1.x = fmaf(w1, k4.x, s1.x); s1.y = fmaf(w1, k4.y, s1.y); s1.z = fmaf(w1, k4.z, s1.z); s1.w = fmaf(w1, k4.w, s1.w);
++        }
++        __syncthreads();
++    }
++
++    head_state4[(size_t)(dv0 + wid * 2) * 32 + lane] = s0;
++    head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane] = s1;
++}
++
++#endif
+ 
+ #if !defined(STRATA_USE_HIP)
+ __device__ __forceinline__ uint32_t f32_to_tf32(float f) {
+@@ -1112,6 +1478,13 @@
+     if (scan_mode == 1) {
+         k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+     } else {
++
++#if !defined(STRATA_USE_HIP)
++        static const int LAB_SCAN=std::getenv("LAB_SCAN")?std::atoi(std::getenv("LAB_SCAN")):0;
++        if (s_sm_major[dev]==7 && LAB_SCAN==8) k_sm70_scan_8<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound); else
++        if (s_sm_major[dev]==7 && LAB_SCAN==16) k_sm70_scan_16<<<dim3(H, 4), 256, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound); else
++
++#endif
+         k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+     }
+     if (g_probe) g_probe("g_scan");
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+--- a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+@@ -971,6 +971,200 @@
+     }
+ }
+ 
++
++#if !defined(STRATA_USE_HIP)
++namespace v70w1v1 {
++template <int CODE>
++__device__ __forceinline__ void w1_dp4a_g8(
++    const uint8_t* __restrict__ base, int chunk, int warp, int lane, int cnt,
++    const int8_t (&xq)[8][768], const float2 (&xd)[8][24], float (&hs)[8][128]) {
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++    const int r0 = chunk * 128 + warp * 16;
++    #pragma unroll 1
++    for (int r = 0; r < 16; ++r) {
++        const uint8_t* rowp = base + (size_t)(r0 + r) * (size_t)(3 * SBB);
++        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++        #pragma unroll
++        for (int sbi = 0; sbi < 3; ++sbi) {
++            IqLaneW w;
++            iq_decode_lane<CODE>(rowp + (size_t)sbi * SBB, lane, w);
++            #pragma unroll
++            for (int q = 0; q < 8; ++q) {
++                acc[q] += iq_lane_dot_q8<CODE>(w, xq[q] + sbi * 256, xd[q] + sbi * 8, lane);
++            }
++        }
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            {
++                const float v = warp_sum_f32(acc[q]);
++                if (lane == 0) hs[q][warp * 16 + r] = v;
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(256) k_iq_dp4a_w1_g8(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ zq, const float2* __restrict__ zd, int K10, float clamp_scale, int8_t* __restrict__ aq) {
++    const int rtile = blockIdx.x & 31;
++    const int it = blockIdx.x >> 5;
++    if (it >= *ng) return;
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr) return;
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    __shared__ __align__(16) int8_t xq[8][768];
++    __shared__ __align__(16) float2 xd[8][24];
++    __shared__ __align__(16) float hs[8][128];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    for (int i = tid; i < 8 * 48; i += 256) {
++        const int q = i / 48, c16 = i - q * 48;
++        const int tok = order[s0 + (q<cnt?q:0)] / K10;
++        *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(zq + (size_t)tok * 768 + c16 * 16);
++    }
++    for (int i = tid; i < 8 * 24; i += 256) {
++        const int q = i / 24, j = i - q * 24;
++        xd[q][j] = zd[(size_t)(order[s0 + (q<cnt?q:0)] / K10) * 24 + j];
++    }
++    __syncthreads();
++
++    switch (d.c1) {
++        case DC_IQ1_S:        w1_dp4a_g8<DC_IQ1_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ1_M:        w1_dp4a_g8<DC_IQ1_M>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ2_XXS:      w1_dp4a_g8<DC_IQ2_XXS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ2_XS:       w1_dp4a_g8<DC_IQ2_XS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ2_S:        w1_dp4a_g8<DC_IQ2_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ3_XXS:      w1_dp4a_g8<DC_IQ3_XXS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ3_S:        w1_dp4a_g8<DC_IQ3_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ4_XS:       w1_dp4a_g8<DC_IQ4_XS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_Q4_K:         w1_dp4a_g8<DC_Q4_K>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_Q8_0:         w1_dp4a_g8<DC_Q8_0>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ3S_32:   w1_dp4a_g8<DC_R4_IQ3S_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ3XXS_32: w1_dp4a_g8<DC_R4_IQ3XXS_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ2_32:    w1_dp4a_g8<DC_R4_IQ2_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ1_32:    w1_dp4a_g8<DC_R4_IQ1_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ2_16:    w1_dp4a_g8<DC_R4_IQ2_16>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ1_16:    w1_dp4a_g8<DC_R4_IQ1_16>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        default: break;
++    }
++    __syncthreads();
++
++    if (warp < cnt) {
++        const int p = order[s0 + warp];
++        const float4 hv = *reinterpret_cast<const float4*>(&hs[warp][lane * 4]);
++        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale),
++                      act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
++        uint32_t qw;
++        float2 ds;
++        iq_quant32_warp(v, lane, qw, ds);
++        int8_t* ap = aq + (size_t)p * 8192;
++        *reinterpret_cast<uint32_t*>(ap + rtile * 128 + lane * 4) = qw;
++        if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[rtile * 4 + (lane >> 3)] = ds;
++    }
++}
++
++
++}
++namespace v70w1v2 {
++template <int CODE>
++__device__ __forceinline__ void w1_dp4a_g8(
++    const uint8_t* __restrict__ base, int chunk, int warp, int lane, int cnt,
++    const int8_t (&xq)[8][768], const float2 (&xd)[8][24], float (&hs)[8][128]) {
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++    const int r0 = chunk * 128 + warp * 16;
++    #pragma unroll 1
++    for (int r = 0; r < 16; ++r) {
++        const uint8_t* rowp = base + (size_t)(r0 + r) * (size_t)(3 * SBB);
++        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++        #pragma unroll 1
++        for (int sbi = 0; sbi < 3; ++sbi) {
++            IqLaneW w;
++            iq_decode_lane<CODE>(rowp + (size_t)sbi * SBB, lane, w);
++            #pragma unroll
++            for (int q = 0; q < 8; ++q) {
++                if (q < cnt) acc[q] += iq_lane_dot_q8<CODE>(w, xq[q] + sbi * 256, xd[q] + sbi * 8, lane);
++            }
++        }
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            if (q < cnt) {
++                const float v = warp_sum_f32(acc[q]);
++                if (lane == 0) hs[q][warp * 16 + r] = v;
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(256) k_iq_dp4a_w1_g8(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ zq, const float2* __restrict__ zd, int K10, float clamp_scale, int8_t* __restrict__ aq) {
++    const int rtile = blockIdx.x & 31;
++    const int it = blockIdx.x >> 5;
++    if (it >= *ng) return;
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr) return;
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    __shared__ __align__(16) int8_t xq[8][768];
++    __shared__ __align__(16) float2 xd[8][24];
++    __shared__ __align__(16) float hs[8][128];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    for (int i = tid; i < cnt * 48; i += 256) {
++        const int q = i / 48, c16 = i - q * 48;
++        const int tok = order[s0 + q] / K10;
++        *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(zq + (size_t)tok * 768 + c16 * 16);
++    }
++    for (int i = tid; i < cnt * 24; i += 256) {
++        const int q = i / 24, j = i - q * 24;
++        xd[q][j] = zd[(size_t)(order[s0 + q] / K10) * 24 + j];
++    }
++    __syncthreads();
++
++    switch (d.c1) {
++        case DC_IQ1_S:        w1_dp4a_g8<DC_IQ1_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ1_M:        w1_dp4a_g8<DC_IQ1_M>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ2_XXS:      w1_dp4a_g8<DC_IQ2_XXS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ2_XS:       w1_dp4a_g8<DC_IQ2_XS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ2_S:        w1_dp4a_g8<DC_IQ2_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ3_XXS:      w1_dp4a_g8<DC_IQ3_XXS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ3_S:        w1_dp4a_g8<DC_IQ3_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_IQ4_XS:       w1_dp4a_g8<DC_IQ4_XS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_Q4_K:         w1_dp4a_g8<DC_Q4_K>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_Q8_0:         w1_dp4a_g8<DC_Q8_0>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ3S_32:   w1_dp4a_g8<DC_R4_IQ3S_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ3XXS_32: w1_dp4a_g8<DC_R4_IQ3XXS_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ2_32:    w1_dp4a_g8<DC_R4_IQ2_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ1_32:    w1_dp4a_g8<DC_R4_IQ1_32>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ2_16:    w1_dp4a_g8<DC_R4_IQ2_16>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        case DC_R4_IQ1_16:    w1_dp4a_g8<DC_R4_IQ1_16>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
++        default: break;
++    }
++    __syncthreads();
++
++    if (warp < cnt) {
++        const int p = order[s0 + warp];
++        const float4 hv = *reinterpret_cast<const float4*>(&hs[warp][lane * 4]);
++        float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale),
++                      act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
++        uint32_t qw;
++        float2 ds;
++        iq_quant32_warp(v, lane, qw, ds);
++        int8_t* ap = aq + (size_t)p * 8192;
++        *reinterpret_cast<uint32_t*>(ap + rtile * 128 + lane * 4) = qw;
++        if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[rtile * 4 + (lane >> 3)] = ds;
++    }
++}
++
++
++}
++
++#endif
+ template <int CODE>
+ __device__ __forceinline__ void w2_dp4a_g8(
+     const uint8_t* __restrict__ base, int r0, int sb0, int lane, int cnt,
+@@ -979,7 +1173,7 @@
+                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
+                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
+     const int ib = lane >> 2;
+-    #pragma unroll
++    #pragma unroll 1
+     for (int u = 0; u < 4; ++u) {
+         bool any_lane = false;
+         #pragma unroll
+@@ -1003,7 +1197,7 @@
+     }
+ }
+ 
+-__global__ void __launch_bounds__(256) k_iq_dp4a_w2_g8(
++__global__ void __launch_bounds__(256, 3) k_iq_dp4a_w2_g8(
+     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+     const int8_t* __restrict__ aq, float* __restrict__ y) {
+@@ -1076,6 +1270,208 @@
+     }
+ }
+ 
++
++#if !defined(STRATA_USE_HIP)
++namespace v70w2v1 {
++template <int CODE>
++__device__ __forceinline__ void w2_dp4a_g8(
++    const uint8_t* __restrict__ base, int r0, int sb0, int lane, int cnt,
++    const int8_t (&xq)[8][1024], const float2 (&xd)[8][32], float (&acc)[2][8]) {
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++    const int ib = lane >> 2;
++    #pragma unroll 1
++    for (int u = 0; u < 4; ++u) {
++        // A zero Q8_1 group has zero scale and zero packed activations.
++        {
++            #pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                IqLaneW w;
++                iq_decode_lane<CODE>(base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB, lane, w);
++                #pragma unroll
++                for (int q = 0; q < 8; ++q) {
++                    if (q < cnt) {
++                        acc[j][q] += iq_lane_dot_q8<CODE>(w, xq[q] + u * 256, xd[q] + u * 8, lane);
++                    }
++                }
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(256, 3) k_iq_dp4a_w2_g8(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ aq, float* __restrict__ y) {
++    const int it = blockIdx.x / 48;
++    const int rtile = blockIdx.x - it * 48;
++    if (it >= *ng) return;
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr) return;
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    __shared__ __align__(16) int8_t xq[8][1024];
++    __shared__ __align__(16) float2 xd[8][32];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int r0 = rtile * 16 + warp * 2;
++    const uint8_t* base = d.base + d.w2off;
++
++    float acc[2][8];
++    #pragma unroll
++    for (int j = 0; j < 2; ++j)
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) acc[j][q] = 0.0f;
++
++    #pragma unroll 1
++    for (int st4 = 0; st4 < 4; ++st4) {
++        const int k0 = st4 * 1024, sb0 = st4 * 4;
++        for (int i = tid; i < cnt * 64; i += 256) {
++            const int q = i >> 6, c16 = i & 63;
++            *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(aq + (size_t)order[s0+q] * 8192 + k0 + c16 * 16);
++        }
++        for (int i = tid; i < cnt * 32; i += 256) {
++            const int q = i >> 5, sub = i & 31;
++            xd[q][sub] = reinterpret_cast<const float2*>(aq + (size_t)order[s0+q] * 8192 + 4096)[st4 * 32 + sub];
++        }
++        __syncthreads();
++        switch (d.c2) {
++            case DC_IQ1_S:        w2_dp4a_g8<DC_IQ1_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ1_M:        w2_dp4a_g8<DC_IQ1_M>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ2_XXS:      w2_dp4a_g8<DC_IQ2_XXS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ2_XS:       w2_dp4a_g8<DC_IQ2_XS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ2_S:        w2_dp4a_g8<DC_IQ2_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ3_XXS:      w2_dp4a_g8<DC_IQ3_XXS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ3_S:        w2_dp4a_g8<DC_IQ3_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ4_XS:       w2_dp4a_g8<DC_IQ4_XS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_Q4_K:         w2_dp4a_g8<DC_Q4_K>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_Q8_0:         w2_dp4a_g8<DC_Q8_0>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ3S_32:   w2_dp4a_g8<DC_R4_IQ3S_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ3XXS_32: w2_dp4a_g8<DC_R4_IQ3XXS_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ2_32:    w2_dp4a_g8<DC_R4_IQ2_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ1_32:    w2_dp4a_g8<DC_R4_IQ1_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ2_16:    w2_dp4a_g8<DC_R4_IQ2_16>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ1_16:    w2_dp4a_g8<DC_R4_IQ1_16>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            default: break;
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            if (q < cnt) {
++                const float v = warp_sum_f32(acc[j][q]);
++                if (lane == 0) y[(size_t)order[s0+q] * 768 + r0 + j] = v;
++            }
++        }
++    }
++}
++
++
++}
++namespace v70w2v2 {
++template <int CODE>
++__device__ __forceinline__ void w2_dp4a_g8(
++    const uint8_t* __restrict__ base, int r0, int sb0, int lane, int cnt,
++    const int8_t (&xq)[8][1024], const float2 (&xd)[8][32], float (&acc)[2][8]) {
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++    const int ib = lane >> 2;
++    #pragma unroll 1
++    for (int u = 0; u < 4; ++u) {
++        // A zero Q8_1 group has zero scale and zero packed activations.
++        {
++            #pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                IqLaneW w;
++                iq_decode_lane<CODE>(base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB, lane, w);
++                #pragma unroll
++                for (int q = 0; q < 8; ++q) {
++                    {
++                        acc[j][q] += iq_lane_dot_q8<CODE>(w, xq[q] + u * 256, xd[q] + u * 8, lane);
++                    }
++                }
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(256, 3) k_iq_dp4a_w2_g8(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ aq, float* __restrict__ y) {
++    const int it = blockIdx.x / 48;
++    const int rtile = blockIdx.x - it * 48;
++    if (it >= *ng) return;
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr) return;
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    __shared__ __align__(16) int8_t xq[8][1024];
++    __shared__ __align__(16) float2 xd[8][32];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int r0 = rtile * 16 + warp * 2;
++    const uint8_t* base = d.base + d.w2off;
++
++    float acc[2][8];
++    #pragma unroll
++    for (int j = 0; j < 2; ++j)
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) acc[j][q] = 0.0f;
++
++    #pragma unroll 1
++    for (int st4 = 0; st4 < 4; ++st4) {
++        const int k0 = st4 * 1024, sb0 = st4 * 4;
++        for (int i = tid; i < 8 * 64; i += 256) {
++            const int q = i >> 6, c16 = i & 63;
++            *reinterpret_cast<uint4*>(&xq[q][c16 * 16]) = *reinterpret_cast<const uint4*>(aq + (size_t)order[s0+(q<cnt?q:0)] * 8192 + k0 + c16 * 16);
++        }
++        for (int i = tid; i < 8 * 32; i += 256) {
++            const int q = i >> 5, sub = i & 31;
++            xd[q][sub] = reinterpret_cast<const float2*>(aq + (size_t)order[s0+(q<cnt?q:0)] * 8192 + 4096)[st4 * 32 + sub];
++        }
++        __syncthreads();
++        switch (d.c2) {
++            case DC_IQ1_S:        w2_dp4a_g8<DC_IQ1_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ1_M:        w2_dp4a_g8<DC_IQ1_M>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ2_XXS:      w2_dp4a_g8<DC_IQ2_XXS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ2_XS:       w2_dp4a_g8<DC_IQ2_XS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ2_S:        w2_dp4a_g8<DC_IQ2_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ3_XXS:      w2_dp4a_g8<DC_IQ3_XXS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ3_S:        w2_dp4a_g8<DC_IQ3_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_IQ4_XS:       w2_dp4a_g8<DC_IQ4_XS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_Q4_K:         w2_dp4a_g8<DC_Q4_K>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_Q8_0:         w2_dp4a_g8<DC_Q8_0>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ3S_32:   w2_dp4a_g8<DC_R4_IQ3S_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ3XXS_32: w2_dp4a_g8<DC_R4_IQ3XXS_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ2_32:    w2_dp4a_g8<DC_R4_IQ2_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ1_32:    w2_dp4a_g8<DC_R4_IQ1_32>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ2_16:    w2_dp4a_g8<DC_R4_IQ2_16>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            case DC_R4_IQ1_16:    w2_dp4a_g8<DC_R4_IQ1_16>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
++            default: break;
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            if (q < cnt) {
++                const float v = warp_sum_f32(acc[j][q]);
++                if (lane == 0) y[(size_t)order[s0+q] * 768 + r0 + j] = v;
++            }
++        }
++    }
++}
++
++
++}
++
++#endif
+ static int8_t* g_iq_zq[16] = {};
+ static float2* g_iq_zd[16] = {};
+ static int g_iq_zq_cap[16] = {};
+@@ -1174,10 +1570,24 @@
+     k_group_pairs_t<8><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);
+     k_iq_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_iq_zq[dev], g_iq_zd[dev]);
+     if (g_expert_mode != 2) {
++
++#if !defined(STRATA_USE_HIP)
++        static const int LAB_W1=std::getenv("LAB_W1")?std::atoi(std::getenv("LAB_W1")):0;
++        if (true && LAB_W1==1) v70w1v1::k_iq_dp4a_w1_g8<<<32 * need2, 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq); else
++        if (true && LAB_W1==2) v70w1v2::k_iq_dp4a_w1_g8<<<32 * need2, 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq); else
++
++#endif
+         k_iq_dp4a_w1_g8<<<32 * need2, 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq);
+     }
+     if (g_probe) g_probe("x_w1");
+     if (g_expert_mode != 1) {
++
++#if !defined(STRATA_USE_HIP)
++        static const int LAB_W2=std::getenv("LAB_W2")?std::atoi(std::getenv("LAB_W2")):0;
++        if (true && LAB_W2==1) v70w2v1::k_iq_dp4a_w2_g8<<<48 * need2, 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y); else
++        if (true && LAB_W2==2) v70w2v2::k_iq_dp4a_w2_g8<<<48 * need2, 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y); else
++
++#endif
+         k_iq_dp4a_w2_g8<<<48 * need2, 256, 0, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y);
+     }
+     if (g_probe) g_probe("x_w2");
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -15,6 +15,7 @@
+ #include "strata/core/serve_stop_bound.hpp"
+ #include "ncx_arch.hpp"
+ #include "ncx_prefill_clamp.hpp"
++#include "ncx_edges.hpp"
+ #include "ncx_cpu_expert.hpp"
+ #include "ncx_kernels.hpp"
+ #include "ncx_kvarena.hpp"
+@@ -57,7 +58,9 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "lab_par.cuh"
+ using namespace strata::nemochonk;
++extern void vision70_offer(void*, size_t);
+ using bf16 = __nv_bfloat16;
+ 
+ #define CK(x)                                                                                              \
+@@ -826,6 +829,18 @@
+     std::vector<cudaEvent_t> ev_promo;
+     std::vector<char> promo_pending;
+     std::vector<uint64_t> slot_promo_gen;
++    // Per-forward, per-capacity queues. The score for a live slot can only
++    // increase inside one heat epoch. Recheck a stale minimum before reuse.
++    bool lab_heap=std::getenv("LAB_HEAP") && std::atoi(std::getenv("LAB_HEAP"));
++    bool lab_validate=std::getenv("LAB_VALIDATE")!=nullptr;
++    uint64_t lab_epoch=0, lab_calls=0,lab_hits=0,lab_checks=0,lab_err=0;
++    double lab_seconds=0;
++    struct Pick { double score; uint64_t last; int slot; };
++    struct Bucket { uint32_t cap; std::vector<Pick> q; };
++    std::vector<Bucket> lab_buckets;
++    std::vector<Pick> lab_skip;
++    int lab_pick(const std::vector<char>& protect,uint32_t need);
++    int lab_scan(const std::vector<char>& protect,uint32_t need);
+     uint64_t promo_gen = 1;
+     bool pool_fuse = std::getenv("NCX_POOL_FUSE") == nullptr || std::atoi(std::getenv("NCX_POOL_FUSE")) != 0;
+     cudaStream_t stc = nullptr;
+@@ -885,6 +900,7 @@
+     size_t pn = 0;
+     std::vector<std::pair<std::string, double>> pacc;
+     bool err_trace = std::getenv("NCX_ERR_TRACE") != nullptr;
++    bool vstat=std::getenv("LAB_STATS"); double cpu_wait_s = 0;
+     double hp_sync = 0, hp_logic = 0;  // host seconds in the per-layer pool sync (GPU work + D2H wait) and in the pool bookkeeping/copy issue (NCX_PROF)
+     void pmark(const char* tag) {
+         if (err_trace) {
+@@ -3072,6 +3088,20 @@
+             }
+         }
+     }
++    if(cpool && tier.h_pin && pack.is_gguf && std::getenv("IQ_RAM_MIB")){
++        std::vector<ncx::NcxCpuExpertJob> host;
++        int split=0;
++        for(size_t i=0;i<ram_order.size();++i){
++            int g=ram_order[i];
++            if(tier.pin_off[g]<0)continue;
++            ncx::NcxCpuExpertJob j{};
++            j.slab=tier.h_pin+tier.pin_off[g];
++            j.c1=h_tab_meta[g].c1;j.c2=h_tab_meta[g].c2;
++            j.w2off=h_tab_meta[g].w2off;
++            host.push_back(j); if(i+size_t(tier.nhot)<ram_order.size())++split;
++        }
++        cpool->iq_prepare(host.data(),int(host.size()),split);
++    }
+     // Auto-sized ordinary-pageable overflow tier: fills remaining free host RAM whenever pinned RAM stops short of local experts,
+     // eliminating Windows ~15 GiB pin ceilings and 32 GB RAM SSD cliffs. NCX_PAGEABLE_RAM_GIB=0 disables; explicit value overrides.
+     const uint64_t n4_local = peer ? (n4 > peer->shard_bytes(1) ? n4 - peer->shard_bytes(1) : 0) : n4;
+@@ -4272,7 +4302,58 @@
+ }
+ 
+ // Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
+-int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
++int Engine::lab_pick(const std::vector<char>& prot,uint32_t need) {
++    auto cmp=[](const Pick& a,const Pick& b){
++        return a.score!=b.score?a.score>b.score:(a.last!=b.last?a.last>b.last:a.slot>b.slot);
++    };
++    auto item=[&](int i){
++        const int g=tier.slot_g[i];
++        return Pick{g<0?-1.0:double(tier.heat[g])/std::max(1u,pack.experts[g].bytes),tier.last[i],i};
++    };
++    if(lab_epoch!=promo_gen) {
++        for(auto& b:lab_buckets)b.q.clear();
++        for(int i=0;i<tier.nhot_active;i++){
++            const uint32_t c=tier.slot_cap[i];
++            size_t j=0; while(j<lab_buckets.size() && lab_buckets[j].cap!=c)++j;
++            if(j==lab_buckets.size())lab_buckets.push_back({c,{}});
++            lab_buckets[j].q.push_back(item(i));
++        }
++        for(auto& b:lab_buckets)std::make_heap(b.q.begin(),b.q.end(),cmp);
++        lab_epoch=promo_gen;
++    }
++    for(auto& b:lab_buckets)if(b.cap==need) {
++        auto& q=b.q; lab_skip.clear(); int ans=-1;
++        while(!q.empty()){
++            Pick old=q.front();int i=old.slot;
++            bool promoted=slot_promo_gen[i]==promo_gen;
++            Pick now=item(i);
++            if(!promoted && !prot[i] && old.score==now.score && old.last==now.last){ans=i;break;}
++            std::pop_heap(q.begin(),q.end(),cmp);q.pop_back();
++            if(promoted)continue;
++            if(prot[i])lab_skip.push_back(now);
++            else {q.push_back(now); std::push_heap(q.begin(),q.end(),cmp);}
++        }
++        for(auto& x:lab_skip){q.push_back(x);std::push_heap(q.begin(),q.end(),cmp);}
++        if(ans>=0)++lab_hits;
++        return ans;
++    }
++    return -1;
++}
++
++int Engine::pick_victim_heat(const std::vector<char>& protect,uint32_t need) {
++    const double t0=vstat?now_s():0;
++    ++lab_calls;
++    int s=-1;
++    if(lab_heap && !keep_homeless && !pp_on && !pool_heat)
++        s=lab_pick(protect,need);
++    if(s<0)s=lab_scan(protect,need);
++    else if(lab_validate){++lab_checks; const int ref=lab_scan(protect,need);
++        if(s!=ref){++lab_err; s=ref;lab_epoch=0;}}
++    if(vstat)lab_seconds+=now_s()-t0;
++    return s;
++}
++
++int Engine::lab_scan(const std::vector<char>& protect, uint32_t need) {
+     auto scan = [&](bool skip_homeless) -> int {
+         int best = -1, best_any = -1;
+         double bs = 1e30, bs_any = 1e30;
+@@ -4410,7 +4491,7 @@
+         }
+         pp.tmp_scratch.clear();
+         if (!pp.cjobs.empty()) {
+-            cpool->wait();
++            { const double w0=vstat ? now_s() : 0; cpool->wait(); if (vstat) cpu_wait_s += now_s()-w0; }
+             if (cpu_mapped && T <= 8) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
+                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
+                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
+@@ -4483,7 +4564,7 @@
+     if (decode_like && (pool_heat || async_promo)) {
+         if (l.moe_slot == 0) {
+             heat_rows += T;
+-            if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
++            if (heat_rows >= 64) { lab_epoch=0; for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
+         }
+         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
+     }
+@@ -4695,7 +4776,7 @@
+                 tier.res[(size_t)gv] = -1;
+                 tab_dirty[(size_t)(gv / NEXP)] = 1;
+             }
+-            fetch_expert(g, s, sf);
++            lab_epoch=0; fetch_expert(g, s, sf);
+             tier.res[(size_t)g] = s;
+             tab_dirty[(size_t)l.moe_slot] = 1;
+             tier.slot_g[(size_t)s] = g;
+@@ -4830,7 +4911,7 @@
+     }
+     if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
+     if (!cjobs.empty()) {
+-        cpool->wait();
++        { const double w0=vstat ? now_s() : 0; cpool->wait(); if (vstat) cpu_wait_s += now_s()-w0; }
+         if (cpu_mapped && T <= 8) {
+             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
+             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
+@@ -5036,7 +5117,9 @@
+                                     smv >= 80, det_topk);
+             }
+             if (det_topk) {
+-                if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
++                static const int vp = std::getenv("LAB_V70_PAR") ? std::atoi(std::getenv("LAB_V70_PAR")) : 0;
++                if (vp>0 && smv==70 && topk_fast && T>8 && p0+t0>=vp && v70lab::dsapp::launch_topk_par(d_idx_scores, p0+t0+tc, d_idx_topk+(size_t)t0*DSA_TOPK,p0+t0,tc,DSA_TOPK,d_idx_topk_scratch,idx_topk_scratch_words,st)) {}
++                else if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                                                                 d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+                 else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+@@ -5066,7 +5149,7 @@
+ 
+ void Engine::forward(const int* ids, int T) {
+     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
+-    ++promo_gen;
++    ++promo_gen; lab_epoch=0;
+     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
+     const double th_fwd0 = now_s();
+     static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
+@@ -5170,6 +5253,9 @@
+         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
+         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
+         const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
++        static const int iq_stage = std::getenv("IQ_STAGE")?std::atoi(std::getenv("IQ_STAGE")):0;
++        bool iq_started=false;
++        const bool iq_advance=defer_pool && T<=8 && cpool && cpu_experts_on && pool_fuse && !prof;
+         const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
+         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
+         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
+@@ -5306,6 +5392,7 @@
+                 }
+             } else if (defer_pool) {
+                 run_moe_pool(l, T, 1);
++                if(iq_advance && iq_stage==2){run_moe_pool(l,T,3);iq_started=true;}
+                 hts(1);
+             } else if (spec_tail) {
+                 // sp-moe: the routed tail (combine, norm, up projection) is queued right behind the early expert launch, BEFORE the host has looked at the ids; a layer whose ids
+@@ -5346,6 +5433,7 @@
+         if (ov) tl(l, 2);
+         if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
+         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
++        if(iq_advance && iq_stage==1){run_moe_pool(l,T,3);iq_started=true;}
+         hts(2);
+         if (l.ffn == 1) {
+             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+@@ -5372,7 +5460,7 @@
+             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+             hts(3);
+             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
+-                run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
++                if(!iq_started) run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
+                 hts(4);
+                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
+                 hts(5);
+@@ -5587,6 +5675,27 @@
+ #include "ncx_fastmtp_ident2.inc"
+ #include "ncx_spec2.inc"
+ #include "ncx_spec2_cmd.inc"
++extern "C" cudaError_t cudaProfilerStart(void);
++extern "C" cudaError_t cudaProfilerStop(void);
++static void (*lab_mark)(const char*)=nullptr;
++// The serve thread exclusively owns the engine between requests.
++// Only the contiguous, permanently mapped staging prefix can be loaned.
++// Never reference hot slots, KV, temporary prefill extensions or another thread.
++struct VisionScratchScope {
++    explicit VisionScratchScope(Engine& e) {
++        vision70_offer(nullptr,0);
++        const auto& t=e.tier;
++        if(e.pp_on || !e.pool_elastic || t.full || !t.d_pool || t.nhot < 0 ||
++           t.nscratch <= 0 || !t.slot_bytes || t.nslots!=t.nhot+t.nscratch ||
++           t.slot_off.size()<size_t(t.nslots) || t.slot_cap.size()<size_t(t.nslots))return;
++        const size_t bytes=size_t(t.nscratch)*t.slot_bytes;
++        for(int s=t.nhot;s<t.nslots;++s)
++            if(t.slot_off[s]!=size_t(s-t.nhot)*t.slot_bytes || t.slot_cap[s]!=t.slot_bytes)return;
++        if(t.nhot && t.slot_off[0]<bytes)return;
++        vision70_offer(t.d_pool,bytes);
++    }
++    ~VisionScratchScope(){vision70_offer(nullptr,0);}
++};
+ #include "ncx_serve.inc"
+ #include "ncx_tkbench.inc"
+ #include "ncx_peer_engine.inc"
+@@ -5726,7 +5835,16 @@
+ 
+ #include "ncx_pptest.inc"
+ 
++#include <dlfcn.h>
+ int main(int argc, char** argv) {
++    if(std::getenv("LAB_TIMELINE")){
++        auto* dl=dlopen("./bin/capture.so",RTLD_NOW|RTLD_LOCAL);
++        if(!dl){fprintf(stderr,"capture: %s\\n",dlerror());return 2;}
++        lab_mark=reinterpret_cast<void(*)(const char*)>(dlsym(dl,"lab_mark"));
++        if(!lab_mark)return 3;
++        lab_mark("Init");
++    }
++
+     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
+     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
+         const char* sv = std::getenv("NCX_SCHED");
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -72,7 +72,7 @@
+ 
+ static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
+ 
+-static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
++static void ncx_ckpt_save(Engine& e, NcxCkpt& c, bool next_anchor = false) {
+     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
+     size_t off = 0;
+     for (auto& l : e.L) {
+@@ -86,7 +86,7 @@
+         off += ncx_ckpt_layer_bytes();
+     }
+     c.blob.resize(off);
+-    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 && e.mtp.mpos >= 0;
++    c.mtp_ok = e.mtp.loaded && e.mtp.mpos == e.pos - 1 + int(next_anchor) && e.mtp.mpos >= 0;
+     if (c.mtp_ok) {
+         c.hprev.resize((size_t)H);
+         CK(cudaMemcpyAsync(c.hprev.data(), e.mtp.h_prev, (size_t)H * 2, cudaMemcpyDeviceToHost, e.st));
+@@ -286,7 +286,7 @@
+ 
+ // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+-    const int NC = 512;
++    const int NC = top_k > 0 ? std::min((int)lg.size(), top_k) : (int)lg.size();
+     auto safe_lg = [&](int id) -> float {
+         const float v = lg[(size_t)id];
+         return std::isfinite(v) ? v : -1e30f;
+@@ -314,7 +314,7 @@
+ }
+ 
+ static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+-    const int NC = 512;
++    const int NC = cnt;
+     const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
+     if (cnt > n_sort) {
+         std::partial_sort(cands, cands + n_sort, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+@@ -326,7 +326,7 @@
+         });
+     }
+     const int n = n_sort;
+-    double p[512];
++    std::vector<double> p((size_t)n);
+     const double mx = cands[0].val;
+     double sum = 0.0;
+     for (int i = 0; i < n; ++i) { p[i] = std::exp((cands[i].val - mx) / temp); sum += p[i]; }
+@@ -596,7 +596,7 @@
+                      (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
+                      parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
+     };
+-    auto add_ckpt = [&]() {
++    auto add_ckpt = [&](bool next_anchor = false) {
+         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
+         std::vector<NcxImgSig> c_imgs;
+         if (!imgs_at_pos((size_t)e.pos, c_imgs)) return;
+@@ -615,7 +615,7 @@
+         NcxCkpt c;
+         c.toks.assign(live.begin(), live.begin() + e.pos);
+         c.imgs = std::move(c_imgs);
+-        ncx_ckpt_save(e, c);
++        ncx_ckpt_save(e, c, next_anchor);
+         c.used = ++clock;
+         cks.push_back(std::move(c));
+     };
+@@ -686,6 +686,7 @@
+             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
+             else if (k == "hold") parse_hold(v, hold_n, hold_id);
+         }
++        std::fprintf(stderr, "[nano] T=%.5g top_p=%.5g min_p=%.5g top_k=%d sampled_spec=%d\n", temp,top_p,min_p,top_k,(int)(g_serve_spec && e.acfg.spec_sampled));
+         if (prefill_only) max_new = 0;
+         std::vector<int> ids;
+         {
+@@ -769,6 +770,7 @@
+                 std::string verr;
+                 std::vector<uint16_t> emb;
+                 try {
++                    VisionScratchScope vision_scratch_scope(e);
+                     if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                         std::printf("ERR image_failed %s\n", verr.c_str());
+                         bad = true;
+@@ -802,8 +804,23 @@
+             has_new_img_tokens = (total_new > 0);
+             e.img_active = has_new_img_tokens;
+         }
++        if(std::getenv("LAB_SWEEP")){
++            int heap,check,pin,budget;float margin;
++            auto f=fopen("run/policy","r");
++            if(!f || fscanf(f,"%d%d%d%d%f",&heap,&check,&pin,&budget,&margin)!=5) return 7;
++            fclose(f);
++            if(pin<1||pin>12||budget<0||budget>8||margin<0.25f||margin>4.f)return 8;
++            e.lab_heap=heap; e.lab_validate=check; e.cpu_max_pinned=pin;
++            e.promo_budget=budget;e.admit_margin=margin;
++        }
++        e.lab_calls=e.lab_hits=e.lab_checks=e.lab_err=0; e.lab_seconds=0; e.lab_epoch=0;
++        if(lab_mark)lab_mark("Prompt");
++        auto nano_bytes=e.tier.fetch_bytes, nano_calls=e.tier.cpu_expert_calls;
++        if(e.prof) {e.pacc.clear(); e.cpu_wait_s=0; e.ht_n=0; e.ht_sync=e.ht_host=0;}
++        const bool trace = std::getenv("LAB_TRACE") && ids.size()>=500;
++        if(trace) {cudaDeviceSynchronize(); cudaProfilerStart();}
+         const double t0 = now_s();
+-        bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
++        bool mtp_live = e.mtp.loaded && g_serve_spec;  // the MTP cells are kept in step through this request
+         bool have_prev = false;
+         if (use_parked) {
+             best_parked->used = ++park_clock;
+@@ -887,12 +904,13 @@
+         // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
+         // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
+         int pre_tail = -1;
+-        if (prefix_cache && !has_new_img_tokens && n >= 18) {
++        if (prefix_cache && n >= 18) {
+             int pt = n;
+             if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
+             if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
+             if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
+         }
++        const ncx::ServeEdges edges(ids, reused, prefix_cache ? max_ckpts : 0, pre_tail);
+         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
+ #if defined(STRATA_USE_HIP)
+         static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
+@@ -928,17 +946,17 @@
+             cks.push_back(std::move(c));
+         };
+         while (o < n) {
+-            // P15: Redesigned server super-batches (>= 2 chunks in a round): exact same cuts (4096 borders + pre_tail),
++            // P15: Redesigned server super-batches (>= 2 chunks in a round): same semantic cuts and 4096 fallback as serial,
+             // per-border GDP checkpoint capture inside layer loop, drafter catch-up from d_lm_streams, and mid-round STOP rollback!
+             if (allow_super_serve && e.pp_on && e.pp_lm_on && o < pp_main_end && e.pp_super_T > e.pp_T) {
+                 std::vector<Engine::SuperChunk> rchunks;
+                 int cur = o;
+                 int round_tot = 0;
+                 while (cur < pp_main_end) {
+-                    const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
++                    const int Tc = edges.clamp(cur, ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax));
+                     if (Tc <= 0 || round_tot + Tc > e.pp_super_T || cur + Tc > pp_main_end) break;
+                     const int end_pos = cur + Tc;
+-                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % 4096 == 0 || end_pos == pre_tail);
++                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % 4096 == 0 || end_pos == pre_tail || edges.has(end_pos));
+                     rchunks.push_back(Engine::SuperChunk{round_tot, Tc, want_ck});
+                     round_tot += Tc;
+                     cur += Tc;
+@@ -1059,12 +1077,15 @@
+                     continue;
+                 }
+             }
+-            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
++            const int T = edges.clamp(o, ncx::next_serve_prefill_chunk(o, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax));
+             e.forward(ids.data() + o, T);
+-            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
++            // Super-batches are disabled for new images. forward() leaves a
++            // complete [T,H] embedding matrix on the same CUDA stream.
++            if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev,
++                                             has_new_img_tokens ? e.d_emb : nullptr);
+             o += T;
+             if (o == n) e.logits(T - 1, 1);
+-            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
++            if (o < n && (o % 4096 == 0 || o == pre_tail || edges.has(o))) add_ckpt();
+             const double nw = now_s();
+             if (nw - last_pp > 0.25 || o == n) {
+                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+@@ -1074,6 +1095,13 @@
+             if (stop_req()) { stopped = true; break; }
+         }
+         const double pp_ms = (now_s() - t0) * 1000.0;
++        if (e.prof || e.vstat) {
++            std::fprintf(stderr, "[nano-prof] %s fetch_MiB=%.2f cpu_expert_calls=%lld cpu_wait_ms=%.3f\n", "prefill", (double)(e.tier.fetch_bytes-nano_bytes)/1048576.0, (long long)(e.tier.cpu_expert_calls-nano_calls), e.cpu_wait_s*1000.0);
++            e.pprint(std::max(1,n-reused));
++            e.pacc.clear();
++            e.cpu_wait_s=0; e.ht_n=0; e.ht_sync=e.ht_host=0;
++            nano_bytes=e.tier.fetch_bytes; nano_calls=e.tier.cpu_expert_calls;
++        }
+         if (stopped) {
+             if (e.pp_on) e.pp_end();
+             live.resize((size_t)o);
+@@ -1081,6 +1109,11 @@
+             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
+             std::fflush(stdout);
+             continue;
++        }
++        if (has_new_img_tokens) {
++            e.img_active = false;
++            std::fprintf(stderr, "[vision-mtp] image rows=%zu/%zu mtp=%d cells=%d expected=%d\n",
++                         e.img_next, e.img_count, int(mtp_live), e.mtp.mpos, n-1);
+         }
+         add_ckpt();  // end of prompt
+         if (max_new == 0) {
+@@ -1100,6 +1133,7 @@
+         int gen_cnt = 0;
+         const char* finish = "length";
+         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
++        if(lab_mark)lab_mark("Decode");
+         const double tg0 = now_s();
+         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
+@@ -1177,7 +1211,12 @@
+                     S.cfg.max_t = 1;
+                 }
+                 bool stop = false;
+-                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler);
++                // Snapshot only committed state, before consuming a new call marker.
++                // The MTP anchor may already include y. h_prev still describes
++                // the last committed row. Restore rewinds mpos to pos-1.
++                if (prefix_cache && y == 9 && e.pos > live_prompt_len)
++                    add_ckpt(S.cfg.use_mtp && e.mtp.anchor_ready);
++                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler, prefix_cache);
+                 live.push_back(y);  // y was fed
+                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
+                 for (int i = 0; i < n; ++i) {
+@@ -1213,12 +1252,23 @@
+             if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) { finish = "hold"; break; }
+             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
+             if (e.kv_elastic && !e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
++            if (prefix_cache && next == 9 && e.pos > live_prompt_len) add_ckpt();
+             e.forward(&next, 1);
+             live.push_back(next);
+             e.logits(0, 1);
+             next = pick();
+         }
+         const double tg_ms = (now_s() - tg0) * 1000.0;
++        if(lab_mark){cudaDeviceSynchronize();lab_mark("Z");}
++        if(e.vstat)fprintf(stderr,"[host] picks=%llu heap=%llu checked=%llu errors=%llu elapsed_ms=%.3f\n",(unsigned long long)e.lab_calls,(unsigned long long)e.lab_hits,(unsigned long long)e.lab_checks,(unsigned long long)e.lab_err,e.lab_seconds*1e3);
++        if(trace) {cudaDeviceSynchronize(); cudaProfilerStop();}
++        if (e.prof || e.vstat) {
++            std::fprintf(stderr, "[nano-prof] %s fetch_MiB=%.2f cpu_expert_calls=%lld cpu_wait_ms=%.3f\n", "decode", (double)(e.tier.fetch_bytes-nano_bytes)/1048576.0, (long long)(e.tier.cpu_expert_calls-nano_calls), e.cpu_wait_s*1000.0);
++            e.pprint(std::max(1,gen_cnt));
++            e.pacc.clear();
++            e.cpu_wait_s=0; e.ht_n=0; e.ht_sync=e.ht_host=0;
++            nano_bytes=e.tier.fetch_bytes; nano_calls=e.tier.cpu_expert_calls;
++        }
+         add_ckpt();  // end of generation (covers the prompt and every token fed back)
+         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
+         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
+diff --git a/engine/src/nemochonk/ncx/ncx_spec2.inc b/engine/src/nemochonk/ncx/ncx_spec2.inc
+--- a/engine/src/nemochonk/ncx/ncx_spec2.inc
++++ b/engine/src/nemochonk/ncx/ncx_spec2.inc
+@@ -418,15 +418,18 @@
+ // ---- the MTP chain (Fast Partial-MTP graph-captured depth 1..3) and its K/V-only catch-up ----
+ // K/V-only MTP cells for N (token, trunk hidden) pairs: split W_e+W_h -> u0 -> attn_norm -> wk, wv -> INT8 KV ring.
+ // When save_last_anchor=true, caches the last row's (u0, x_attn) into (u0_anchor, x_attn_anchor) so Pass 1 reuses it directly.
+-static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bool save_last_anchor = false) {
++static void mtp_kv_only(Engine& e, const int* tok, const bf16* hidden, int N, bool save_last_anchor = false, const bf16* embedded = nullptr) {
+     Engine::Mtp& m = e.mtp;
+     Layer& l = m.l;
+     Dsa& d = l.dsa;
+     const int cap = std::max(1, m.scratch_rows);
+     for (int off = 0; off < N; off += cap) {
+         const int n = std::min(cap, N - off);
+-        e.embed_rows(tok + off, n);
+-        nc_rmsnorm_bf16(e.d_emb, m.norm_e, m.pe, n, H, EPS, e.st);
++        // The normal forward already populated d_emb with the correct projected
++        // image rows. Never consume img_next twice or look up token 10 as text.
++        if (!embedded) e.embed_rows(tok + off, n);
++        const bf16* rows = embedded ? embedded + (size_t)off * H : e.d_emb;
++        nc_rmsnorm_bf16(rows, m.norm_e, m.pe, n, H, EPS, e.st);
+         nc_rmsnorm_bf16(hidden + (size_t)off * H, m.norm_h, m.ph, n, H, EPS, e.st);
+         e.qlin(m.lin_e, m.pe, n, m.u0_e);
+         e.qlin(m.lin_h, m.ph, n, m.u0);
+@@ -450,7 +453,7 @@
+ 
+ // Tail-only batched prefill catch-up for chunk [o, o + T) of a prompt of length Pn.
+ // Skips prompt cells below max(0, (Pn - 1) - W_mtp) completely, and batches (h_prev + d_final_h[0..T-2]) into mtp_kv_only(..., T).
+-static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev) {
++static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn, bool& have_prev, const bf16* embedded = nullptr) {
+     Engine::Mtp& m = e.mtp;
+     const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
+     const int c_beg = have_prev ? (o - 1) : o;
+@@ -468,10 +471,11 @@
+             const int c0 = std::min(N, m.scratch_rows);
+             CK(cudaMemcpyAsync(m.u1, m.h_prev, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+             if (c0 > 1) CK(cudaMemcpyAsync(m.u1 + H, e.d_final_h, (size_t)(c0 - 1) * H * 2, cudaMemcpyDeviceToDevice, e.st));
+-            mtp_kv_only(e, prompt + o, m.u1, c0);
+-            if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0);
++            mtp_kv_only(e, prompt + o, m.u1, c0, false, embedded);
++            if (N > c0) mtp_kv_only(e, prompt + o + c0, e.d_final_h + (size_t)(c0 - 1) * H, N - c0, false, embedded ? embedded + (size_t)c0 * H : nullptr);
+         } else {
+-            mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg);
++            mtp_kv_only(e, prompt + run_beg + 1, e.d_final_h + (size_t)(run_beg - o) * H, run_end - run_beg, false,
++                        embedded ? embedded + (size_t)(run_beg + 1 - o) * H : nullptr);
+         }
+     } else if (c_end > m.mpos) {
+         m.mpos = c_end;
+@@ -536,7 +540,7 @@
+ // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
+ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                        const std::function<int(int)>& sampler = nullptr,
+-                       const std::function<void(int)>& prepare_sampler = nullptr) {
++                       const std::function<void(int)>& prepare_sampler = nullptr, bool split_calls = false) {
+     Engine& e = S.e;
+     Engine::Mtp& m = e.mtp;
+     const int EOS = 2;
+@@ -655,6 +659,12 @@
+     }
+     S.st.t_draft += now_s() - td0;
+     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
++    // A verified bonus is emitted but not fed yet. End the verification
++    // window before TOOL_CALLS so the next cycle can snapshot that boundary.
++    if (split_calls) {
++        auto sep = std::find(chain.begin(), chain.end(), 9);
++        if (sep != chain.end()) chain.erase(sep, chain.end());
++    }
+     const int K = (int)chain.size();
+     // verify window [y_cur, chain...]
+     const double tv0 = now_s();
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -4268,6 +4268,8 @@
+ 
+     @staticmethod
+     def load(source: str) -> bytes:
++        if not source.startswith("data:image/"):
++            raise ValueError("Attach image data as a base64 data:image/ URL")
+         if source.startswith("data:"):
+             try:
+                 return base64.b64decode(source.split(",", 1)[1])
+@@ -5538,6 +5540,162 @@
+ 
+     def finish(self, reason=None):
+         return []
++
++
++from array import array as _NCArray
++from collections import OrderedDict as _NCOrdered
++import hashlib as _nchash
++import threading as _ncthread
++import json as _ncjson
++
++class _NemoTurns:
++    """Preserve native BPE for complete Tekken v15 tool turns. No KV handles or files."""
++    def __init__(self):
++        self.lock = _ncthread.Lock()
++        self.entries = _NCOrdered()
++        self.count = 0
++
++    @staticmethod
++    def _object(pairs):
++        obj = dict(pairs)
++        if len(pairs) != len(obj):
++            raise ValueError("ambiguous JSON")
++        return obj
++
++    @staticmethod
++    def _fingerprint(tok, part):
++        if not part or part[-1] != 2 or 9 not in part:
++            return None
++        # Controls are actual token IDs. Never parse markup typed inside ordinary text.
++        controls = [(j, t) for j, t in enumerate(part) if t < 1000]
++        def text(a, b):
++            return tok.decode(part[a:b], errors="strict")
++        start = 0
++        think = ''
++        if controls[0] == (0, 34):
++            if len(controls) < 3 or controls[1][1] != 35:
++                return None
++            think = text(1, controls[1][0]).strip()
++            start = controls[1][0]+1
++            controls = controls[2:]
++        if len(controls)<3 or len(controls)%2 != 1 or controls[0][1] != 9:
++            return None
++        speech = text(start, controls[0][0]).strip()
++        calls = []
++        for j in range(0, len(controls)-1, 2):
++            (a,t),(b,u),(c,_) = controls[j:j+3]
++            if t != 9 or u != 32 or a+1 >= b:
++                return None
++            name = text(a+1,b)
++            obj = _ncjson.loads(text(b+1,c), object_pairs_hook=_NemoTurns._object)
++            if not isinstance(obj, dict):
++                return None
++            calls.append([name,obj])
++        norm = _ncjson.dumps([think,speech,calls], sort_keys=True, ensure_ascii=False,
++                             allow_nan=False, separators=(',',':'))
++        return _nchash.sha256(norm.encode()).digest()
++
++    def remember(self, tok, ids, raw):
++        if not ids or not raw or 9 not in raw or len(raw)>250000:
++            return
++        try:
++            n = len(ids)
++            if ids[-2:] == [34,35]:
++                n -= 2
++                raw = [34,35] + raw
++            if n<=0 or ids[n-1] not in (4,8):
++                return
++            fp = self._fingerprint(tok,raw)
++            if fp is None:
++                return
++            key = n, _nchash.sha256(_NCArray("I",ids[:n])).digest(), fp
++            value = _NCArray("I",raw)
++        except (ValueError,TypeError,OverflowError,RecursionError,IndexError):
++            return
++        with self.lock:
++            self.count -= len(self.entries.pop(key, ()))
++            self.entries[key] = value
++            self.count += len(value)
++            while self.count > 2097152 or len(self.entries) > 1024:
++                self.count -= len(self.entries.popitem(last=False)[1])
++
++    @classmethod
++    def _matching_calls(cls,tok,part,key,entries):
++        # A frontend drops the empty Off block and may normalize JSON. If the
++        # last call changed, only borrow *complete* preceding calls. Never
++        # borrow arguments from the call being edited. The first comparison
++        # includes reasoning and speech. All comparisons use parsed JSON.
++        marks=[i for i,t in enumerate(part) if t==9]
++        if len(marks)<2 or key[2] is None:
++            return None
++        best=0
++        result=None
++        for other,value in reversed(entries.items()):
++            if other[:2]!=key[:2]:
++                continue
++            old=value.tolist()
++            ends=[i for i,t in enumerate(old) if t==9][1:]+[len(old)-1]
++            if len(ends)<=best:
++                continue
++            a=b=0
++            for k,(i,j) in enumerate(zip(marks[1:],ends),1):
++                fp=cls._fingerprint(tok,part[a:i]+[2])
++                if fp is None or fp!=cls._fingerprint(tok,old[b:j]+[2]):
++                    break
++                a,b=i,j
++                if k>best:
++                    best=k
++                    result=(old,b,a)
++            if best==len(marks)-1:
++                break
++        if result is None:
++            return None
++        old,b,a=result
++        return _NCArray("I",old[:b]+part[a:])
++
++    def restore(self,tok,ids):
++        with self.lock:
++            if not self.entries or 9 not in ids:
++                return ids
++            entries = self.entries.copy()
++        starts = {key[0] for key in entries}
++        prev = pos = offset = changed = 0
++        out = []
++        digest = _nchash.sha256()
++        try:
++            for end in (i for i,t in enumerate(ids) if t==2):
++                begin = end
++                while begin>pos and ids[begin-1] not in (4,8):
++                    begin -= 1
++                pos = end+1
++                if begin==0 or ids[begin-1] not in (4,8) or begin+offset not in starts:
++                    continue
++                part = ids[begin:pos]
++                if 9 not in part:
++                    continue
++                digest.update(_NCArray("I",ids[prev:begin]))
++                out.extend(ids[prev:begin])
++                prev = begin
++                key = begin+offset, digest.digest(), self._fingerprint(tok,part)
++                exact = entries.get(key)
++                if (exact is None and os.environ.get("LAB_BIN")=="cu71-vision"
++                        and os.environ.get("MISTRAL_VARIANT") in ("original","abliterated")):
++                    exact=self._matching_calls(tok,part,key,entries)
++                if exact is None or exact == _NCArray("I",part):
++                    continue
++                offset += len(exact)-len(part)
++                changed += 1
++                out.extend(exact)
++                digest.update(exact)
++                prev = pos
++        except (ValueError,TypeError,OverflowError,RecursionError,IndexError):
++            return ids
++        if changed:
++            out.extend(ids[prev:])
++            if len(out)>250000:
++                return ids
++            return out
++        return ids
+ 
+ 
+ class Service:
+@@ -5684,6 +5842,7 @@
+             self.stop_ids |= ling32_kind.end_ids(tokenizer)
+             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
+         self.nemochonk = getattr(engine, "nemochonk_engine", False) is True    # the NemoChonk-Nano-95B-A7B engine: </s> ends a turn; every control token's text typed into a message stays text
++        self._native_turns = (_NemoTurns() if self.nemochonk and os.environ.get("NC_NATIVE_TURNS","1")!="0" else None)
+         if self.nemochonk:
+             self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
+             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
+@@ -7294,7 +7453,10 @@
+         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
+             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
+-        self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
++        # Empty thinking prefill must survive an effort switch. Never import an
++        # older Max answer into an Off request just because the same tools ran.
++        if getattr(self,"_native_turns",None) is None or nemochonk_dialect.wants_thinking(kwargs):
++            self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+         ids, closed = self._encode_prompt(messages, tools, kwargs)
+         encoded_ids = ids
+         thinking = thinking_enabled(kwargs)
+@@ -7431,6 +7593,11 @@
+                 ctx = getattr(self.engine, "known_ctx", 0)
+                 if ctx <= 0:
+                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
++            turns = getattr(self, "_native_turns", None)
++            if turns is not None and not (req or {}).get("strata_prefix"):
++                restored = turns.restore(self.tok, ids)
++                if len(restored) <= max(len(ids), ctx-CTX_SLACK-extra_img_tokens-max(1,max_new or 1)):
++                    ids = restored
+             eff_prompt_len = len(ids) + extra_img_tokens
+             room = ctx - CTX_SLACK - eff_prompt_len
+             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
+@@ -8788,6 +8955,11 @@
+                 # hears that the call was cut (chars 0: it is not in the text); the server's own retry (finish "stop", no call started)
+                 # never ran for it, and a cut by max tokens would only meet the same cap again.
+                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
++        turns = getattr(self, "_native_turns", None)
++        if (turns is not None and not raw and finish == "stop" and not forced_text
++                and not (cancel.is_set() or recovery_count or nf_retried or markup_retried or rejected)
++                and "stop_sequence" not in done and "unread_tool_markup" not in done):
++            turns.remember(self.tok, ids, raw_ids)
+         yield "done", done
+ 
+ 

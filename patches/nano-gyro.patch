@@ -1,0 +1,1146 @@
+diff --git a/engine/src/nemochonk/nc_cpu_mxfp4.cpp b/engine/src/nemochonk/nc_cpu_mxfp4.cpp
+--- a/engine/src/nemochonk/nc_cpu_mxfp4.cpp
++++ b/engine/src/nemochonk/nc_cpu_mxfp4.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // engine/src/nemochonk/nc_cpu_mxfp4.cpp - Baseline-ISA CPU expert coordinator with runtime AVX2 / ARM64 NEON / scalar dispatch + Strata S_K gemm_sk_q8_1.
+ #include "nc_cpu_mxfp4.hpp"
+ #include "third_party/ggml/ggml-common-tq.h"
+@@ -642,6 +643,21 @@
+     return table.data;
+ }
+ 
++#if defined(NC_HAVE_AVX2_TU)
++void v70_tq8_dispatch(const int16_t*, const uint8_t*, const NcCpuActQ8_1* const*, int, int, float*) noexcept;
++static const int16_t* xeon_table(){
++    struct Cache {
++        alignas(64) int16_t x[65536 * 4];
++        Cache() {
++            const auto* t=nc_tq_state_table();
++            for(unsigned i=0;i<32768;++i)
++                std::memcpy(x+4*(((i&255)<<8)|(i>>8)), t+4*i, 8);
++        }
++    };
++    static const Cache cache;
++    return cache.x;
++}
++#endif
+ void nc_hadamard_rotate_128_cpu(float* x, int n, const float* signs) noexcept {
+     if (!x || n <= 0 || (n & 127) != 0) return;
+     if (signs != nullptr) {
+@@ -711,7 +727,9 @@
+ }
+ void nc_tq_row_avx2_wrap_k8(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
+                             int cnt, int K, float* out_m) noexcept {
+-    nc_tq_row_multi_tok_avx2_k8(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m);
++    static const bool xeon=std::getenv("V70_XEON")!=nullptr;
++    if(xeon && cnt<=6) v70_tq8_dispatch(xeon_table(),row,act_ptrs,cnt,K,out_m);
++    else nc_tq_row_multi_tok_avx2_k8(nc_tq_state_table(), row, act_ptrs, cnt, K, out_m);
+ }
+ #endif
+ 
+diff --git a/engine/src/nemochonk/nc_cpu_mxfp4_avx2.cpp b/engine/src/nemochonk/nc_cpu_mxfp4_avx2.cpp
+--- a/engine/src/nemochonk/nc_cpu_mxfp4_avx2.cpp
++++ b/engine/src/nemochonk/nc_cpu_mxfp4_avx2.cpp
+@@ -557,6 +557,83 @@
+ #endif
+ }
+ 
++template<int N>
++static void xeon_tq8(const int16_t* table, const uint8_t* row,
++                                const NcCpuActQ8_1* const* act_ptrs,
++                                int cnt, int K, float* out_m) noexcept {
++    if (!table || !row || !act_ptrs || !out_m || cnt <= 0 || cnt > 8 || K <= 0 || (K & 127) != 0) return;
++#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
++    constexpr int KB=8;
++    constexpr size_t BLK_BYTES = 2u + 4u * (size_t)KB;
++    constexpr int NB = 4 * KB;
++    const int nb = K >> 7;
++    auto ld_row = [&](uint32_t s) noexcept -> long long {
++        long long w;
++        std::memcpy(&w, table + 4u * s, sizeof(w));
++        return w;
++    };
++    auto rows4 = [&](uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) noexcept -> __m256i {
++        return _mm256_set_epi64x(ld_row(s3), ld_row(s2), ld_row(s1), ld_row(s0));
++    };
++    // TQ2_T uses a cyclic pair of bytes. Pre-swapped table indices remove the
++    // shift/or chain in the hot loop. The first pair spans the wrap only.
++    auto tq_st = [](const uint8_t* qs, uint64_t, int t) noexcept -> uint32_t {
++        if (!t) return (((unsigned)qs[0] << 8) | qs[31]) & 0xff7fu;
++        uint16_t u; std::memcpy(&u,qs+t-1,2);
++        return u & 0xff7fu;
++    };
++    __m128 acc[N];
++    for (int m = 0; m < N; ++m) acc[m] = _mm_setzero_ps();
++
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t* blk = row + (size_t)i * BLK_BYTES;
++        const uint8_t* qs = blk + 2;
++        uint64_t wrap = 0;
++        if constexpr (KB != 8) {
++            wrap = (uint64_t)rd_u32_avx2(qs + NB - 4) | ((uint64_t)rd_u32_avx2(qs) << 32);
++        }
++        __m256i wv[8];
++#if defined(__GNUC__)
++#pragma GCC unroll 8
++#endif
++        for (int g = 0; g < 8; ++g) {
++            wv[g] = rows4(tq_st(qs, wrap, 4 * g + 0), tq_st(qs, wrap, 4 * g + 1),
++                          tq_st(qs, wrap, 4 * g + 2), tq_st(qs, wrap, 4 * g + 3));
++        }
++        const __m128 dx = _mm_set1_ps(fp16_u16_to_f32_avx2(rd_u16_avx2(blk)));
++        for (int m = 0; m < N; ++m) {
++            const NcCpuActQ8_1* a = act_ptrs[m] + 4 * i;
++            const __m256i q0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[0].qs)));
++            const __m256i q1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[0].qs + 16)));
++            const __m256i q2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[1].qs)));
++            const __m256i q3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[1].qs + 16)));
++            const __m256i q4 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[2].qs)));
++            const __m256i q5 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[2].qs + 16)));
++            const __m256i q6 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[3].qs)));
++            const __m256i q7 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a[3].qs + 16)));
++
++            const __m256i p0 = _mm256_add_epi32(_mm256_madd_epi16(wv[0], q0), _mm256_madd_epi16(wv[1], q1));
++            const __m256i p1 = _mm256_add_epi32(_mm256_madd_epi16(wv[2], q2), _mm256_madd_epi16(wv[3], q3));
++            const __m256i p2 = _mm256_add_epi32(_mm256_madd_epi16(wv[4], q4), _mm256_madd_epi16(wv[5], q5));
++            const __m256i p3 = _mm256_add_epi32(_mm256_madd_epi16(wv[6], q6), _mm256_madd_epi16(wv[7], q7));
++
++            const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
++            const __m128i s = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
++            const __m128 da = _mm_set_ps(a[3].d, a[2].d, a[1].d, a[0].d);
++            acc[m] = _mm_fmadd_ps(_mm_cvtepi32_ps(s), _mm_mul_ps(dx, da), acc[m]);
++        }
++    }
++    for (int m = 0; m < N; ++m) {
++        alignas(16) float v[4];
++        _mm_store_ps(v, acc[m]);
++        out_m[m] = ((v[0] + v[1]) + (v[2] + v[3])) * (1.0f / 8192.0f);
++    }
++#else
++    (void)table;
++    nc_tq_row_multi_tok_scalar(KB, row, act_ptrs, cnt, K, out_m);
++#endif
++}
++
+ }  // namespace
+ 
+ void nc_tq_row_multi_tok_avx2_k6(const int16_t* table, const uint8_t* row,
+@@ -571,6 +648,14 @@
+     nc_tq_row_multi_tok_avx2_t<7>(table, row, act_ptrs, cnt, K, out_m);
+ }
+ 
++// Haswell: specialize common group sizes. Keep integer dot products
++// and the order of the four FP32 sums identical to the baseline.
++void v70_tq8_dispatch(const int16_t* table, const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
++                     int cnt, int K, float* out_m) noexcept {
++#define V70_APPLY(N) case N: xeon_tq8<N>(table,row,act_ptrs,N,K,out_m); return
++    switch(cnt){V70_APPLY(1);V70_APPLY(2);V70_APPLY(3);V70_APPLY(4);V70_APPLY(5);V70_APPLY(6);V70_APPLY(7);V70_APPLY(8);}
++#undef V70_APPLY
++}
+ void nc_tq_row_multi_tok_avx2_k8(const int16_t* table, const uint8_t* row,
+                                  const NcCpuActQ8_1* const* act_ptrs,
+                                  int cnt, int K, float* out_m) noexcept {
+diff --git a/engine/src/nemochonk/nc_engine.cu b/engine/src/nemochonk/nc_engine.cu
+--- a/engine/src/nemochonk/nc_engine.cu
++++ b/engine/src/nemochonk/nc_engine.cu
+@@ -2,6 +2,7 @@
+ // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
+ // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
+ #include "nc_engine.hpp"
++#include "nc_tekken.hpp"
+ #include "nc_kvarn.cuh"
+ #include "nc_kv_stream.cuh"
+ #include "nc_tq_kernels.cuh"
+@@ -188,7 +189,8 @@
+     const NcGgufDir* gguf_src = nullptr;
+ 
+     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
+-    std::unique_ptr<uint8_t[]> host_arena;
++    std::shared_ptr<uint8_t[]> host_arena;
++    bool direct_dma = false;
+     size_t host_arena_bytes = 0;
+     std::string ckpt_prefix;
+     std::vector<HostExpertSlice> slices; // size 512
+@@ -512,6 +514,7 @@
+         bool job_error = false;
+         std::string error_msg;
+         const uint8_t* const* expert_srcs = nullptr;
++        bool direct_dma = false;
+         int n_total = 0;
+         size_t eb_total = 0;
+         int round_slots = 0;
+@@ -680,6 +683,10 @@
+     std::vector<MoeLayerWeights*> elastic_moes;
+     std::vector<size_t> elastic_moe_off;
+     std::vector<int> elastic_moe_max_slots;
++    // Leave the pages spanning adjacent layers mapped. Lend only whole interior
++    // pages of each layer and treat any incomplete final expert as evicted.
++    std::vector<int64_t> v70_end;
++    std::vector<size_t> v70_borrowed;
+     // Per-slot elastic DSA caches are tracked in Impl::SlotState.
+ 
+     // Per-GPU reusable MoE expert buckets (owned by the stage thread driving this GPU)
+@@ -746,6 +753,7 @@
+                 sp->cv.wait(lk, [&]() { return sp->stop || (sp->job_active && !sp->job_done); });
+                 if (sp->stop) break;
+                 const uint8_t* const* srcs_all = sp->expert_srcs;
++                const bool direct=sp->direct_dma;
+                 const int n_total = sp->n_total;
+                 const size_t eb_total = sp->eb_total;
+                 const int rslots = sp->round_slots;
+@@ -784,7 +792,7 @@
+                             dsts[si] = h_cold_ring[hb] + (size_t)si * eb_total;
+                             srcs[si] = srcs_all[base + si];
+                         }
+-                        {
++                        if(!direct) {
+                             std::lock_guard<std::mutex> clk(*crew_mu);
+                             crew->copy(dsts, srcs, n_exp, eb_total);
+                         }
+@@ -801,7 +809,11 @@
+                         if (!(fmask & 1)) {
+                             ce = cudaStreamWaitEvent(copy_stream, ev_cold_ring_compute[rs], 0);
+                         }
+-                        if (ce == cudaSuccess) {
++                        if(ce==cudaSuccess && direct){
++                            for(int si=0;si<n_exp && ce==cudaSuccess;si++)
++                                ce=cudaMemcpyAsync(d_cold_ring[rs]+(size_t)si*eb_total,srcs[si],eb_total,
++                                                   cudaMemcpyHostToDevice,copy_stream);
++                        } else if (ce == cudaSuccess) {
+                             ce = cudaMemcpyAsync(d_cold_ring[rs], h_cold_ring[hb],
+                                                  (size_t)n_exp * eb_total, cudaMemcpyHostToDevice, copy_stream);
+                         }
+@@ -895,6 +907,7 @@
+         elastic_exp_vmm.release();
+         elastic_moes.clear();
+         elastic_moe_off.clear();
++        v70_end.clear();v70_borrowed.clear();
+         elastic_moe_max_slots.clear();
+         logits_cap = 6;
+         auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+@@ -1535,12 +1548,17 @@
+     }
+ 
+     static void sync_elastic_moe_slots(GpuCtx& g) {
+-        const uint64_t mapped_b = g.elastic_exp_vmm.mapped_bytes();
++        const bool spread=!g.v70_end.empty();
++        const uint64_t prefix=spread?0:g.elastic_exp_vmm.mapped_bytes();
++        const uint64_t gran=g.elastic_exp_vmm.granularity();
+         for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+             MoeLayerWeights* mp = g.elastic_moes[i];
+             const size_t off_b = g.elastic_moe_off[i];
+             const int max_sl = g.elastic_moe_max_slots[i];
+             const size_t eb_tot = mp->eb.total();
++            const uint64_t end_b=off_b+(uint64_t)max_sl*eb_tot;
++            const uint64_t mapped_b=!spread ? prefix :
++                (g.v70_end[i]==(int64_t)(end_b/gran) ? end_b : (uint64_t)g.v70_end[i]*gran);
+             int new_sl = 0;
+             if (mapped_b > off_b && eb_tot > 0) {
+                 new_sl = (int)std::min<uint64_t>((uint64_t)max_sl, (mapped_b - off_b) / eb_tot);
+@@ -1560,6 +1578,38 @@
+     }
+ 
+     static uint64_t borrow_expert_chunk(GpuCtx& g, NcStats& stats) {
++        if(!g.v70_end.empty()){
++            const uint64_t gran=g.elastic_exp_vmm.granularity();
++            size_t pick=0; double best=-1;
++            // Keep the MTP layer (index zero) resident. Distribute pressure on
++            // the main layers in proportion to each layer's starting capacity.
++            for(size_t i=1;i<g.v70_end.size();i++){
++                uint64_t base=g.elastic_moe_off[i];
++                auto* m=g.elastic_moes[i];
++                uint64_t bytes=(uint64_t)g.elastic_moe_max_slots[i]*m->eb.total();
++                if(g.v70_end[i]<1) continue;
++                uint64_t after=(uint64_t)(g.v70_end[i]-1)*gran;
++                if(after<base+m->eb.total())continue;
++                double ratio=double(after-base)/double(bytes);
++                if(ratio>best){best=ratio;pick=i;}
++            }
++            if(!pick)return 0;
++            uint64_t h=g.elastic_exp_vmm.unmap(g.v70_end[pick]-1);
++            if(!h)return 0;
++            --g.v70_end[pick];
++            g.v70_borrowed.push_back(pick);
++            sync_elastic_moe_slots(g);
++            ++stats.elastic_borrows;
++            if(g.v70_borrowed.size()%128==0){
++                int lo=10000,hi=0;
++                for(size_t i=1;i<g.elastic_moes.size();i++){
++                    int n=g.elastic_moes[i]->vram_slots;
++                    lo=std::min(lo,n);hi=std::max(hi,n);
++                }
++                std::fprintf(stderr,"[v70] %zu pages lent, slots %d..%d, MTP=%d\n",g.v70_borrowed.size(),lo,hi,g.elastic_moes.front()->vram_slots);
++            }
++            return h;
++        }
+         const int64_t mapped_n = g.elastic_exp_vmm.mapped_prefix();
+         if (mapped_n <= 0) return 0;
+         const uint64_t h = g.elastic_exp_vmm.unmap(mapped_n - 1);
+@@ -1860,7 +1910,21 @@
+                 }
+             }
+             sl.kv_mapped_tokens[(size_t)gi] = init_tok;
+-            if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
++            if(!freed.empty() && !g.v70_end.empty()){
++                size_t fi=0;
++                while(fi<freed.size() && !g.v70_borrowed.empty()){
++                    size_t i=g.v70_borrowed.back();
++                    int64_t page=g.v70_end[i];
++                    if(g.elastic_exp_vmm.mapped(page))break;
++                    if(!g.elastic_exp_vmm.map_range(page,page+1,[&](){return freed[fi++];}))break;
++                    ++g.v70_end[i];
++                    g.v70_borrowed.pop_back();
++                    ++stats.elastic_returns;
++                }
++                for(;fi<freed.size();++fi)nc_vmm_chunk_free(freed[fi]);
++                sync_elastic_moe_slots(g);
++                std::fprintf(stderr,"[v70] after KV shrink %zu pages lent\n",g.v70_borrowed.size());
++            } else if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
+                 size_t fi = 0;
+                 const int64_t cur_mapped = g.elastic_exp_vmm.mapped_prefix();
+                 const int64_t want = std::min<int64_t>(g.elastic_exp_vmm.chunks(), cur_mapped + (int64_t)freed.size());
+@@ -4128,7 +4192,21 @@
+             cur_off = (cur_off + m.eb.total() + 63u) & ~size_t(63);
+         }
+         m.host_arena_bytes = cur_off;
+-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
++        // A pinned destination lets us read packed TQ2_T from the GGUF just once.
++        // On systems without the requisite memory, retain the paged path.
++        if (cur_off && (m.is_tq2_t || (&m==&mtp.moe && std::getenv("V70_MTP_FRONT"))) && std::getenv("V70_PIN")) {
++            uint8_t* p = nullptr;
++            if (cudaMallocHost(&p,cur_off)==cudaSuccess) {
++                m.host_arena.reset(p,[](uint8_t* q){ cudaFreeHost(q); });
++                m.direct_dma = true;
++                std::fprintf(stderr,"[v70] pinned expert layer %.1f MiB\n",cur_off/1048576.);
++            } else {
++                cudaGetLastError();
++                std::fprintf(stderr,"[v70] cannot pin layer, using pageable path\n");
++            }
++        }
++        if (cur_off > 0 && !m.direct_dma) m.host_arena.reset(new uint8_t[cur_off]);
++
+ 
+         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
+         if (cur_off > 0) {
+@@ -5208,7 +5286,8 @@
+     }
+ 
+     static bool cold_experts_go_to_card(const GpuCtx& g, const MoeLayerWeights& m, int T) {
+-        return (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
++        return (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 &&
++               (nc_tc_ok(g.sm_version) || (g.sm_version == 70 && m.is_tq2_t)) &&
+                !m.pinned_mxfp4_no_host && !m.slices.empty() &&
+                (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT || m.slices[0].fmt == ExpertFmt::TQ2_T);
+     }
+@@ -5353,8 +5432,8 @@
+             m.slot_to_expert[(size_t)victim_slot] = -1;
+             uint8_t* const promo_dst = g.h_promo_ring[ri];
+             const uint8_t* const promo_src = m.host_w1_p(e);
+-            copy_crew_locked(&promo_dst, &promo_src, 1, m.eb.total());
+-            cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb), g.h_promo_ring[ri], m.eb.total(),
++            if(!m.direct_dma) copy_crew_locked(&promo_dst, &promo_src, 1, m.eb.total());
++            cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb), m.direct_dma?promo_src:g.h_promo_ring[ri], m.eb.total(),
+                             cudaMemcpyHostToDevice, g.copy_stream);
+             cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+             g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+@@ -5524,9 +5603,15 @@
+                 }
+             }
+             if (cold_staged > 0) {
+-                copy_crew_locked(cold_dst, cold_src, cold_staged, m.eb.total());
+-                cudaMemcpyAsync(g.d_cold_stage[cold_buf], g.h_cold_stage[cold_buf],
++                if (m.direct_dma) {
++                    for(int j=0;j<cold_staged;j++)
++                        cudaMemcpyAsync(g.d_cold_stage[cold_buf]+(size_t)j*m.eb.total(), cold_src[j],m.eb.total(),
++                                        cudaMemcpyHostToDevice,g.copy_stream);
++                } else {
++                    copy_crew_locked(cold_dst, cold_src, cold_staged, m.eb.total());
++                    cudaMemcpyAsync(g.d_cold_stage[cold_buf], g.h_cold_stage[cold_buf],
+                                 (size_t)cold_staged * m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
++                }
+                 cudaEventRecord(g.ev_cold_copy[cold_buf], g.copy_stream);
+                 plan.cold_dec_buf = cold_buf;
+             }
+@@ -5792,9 +5877,15 @@
+                 }
+             }
+             if (cold_staged > 0) {
+-                copy_crew_locked(cold_dst, cold_src, cold_staged, m.eb.total());
+-                cudaMemcpyAsync(g.d_cold_stage[cold_buf], g.h_cold_stage[cold_buf],
++                if (m.direct_dma) {
++                    for(int j=0;j<cold_staged;j++)
++                        cudaMemcpyAsync(g.d_cold_stage[cold_buf]+(size_t)j*m.eb.total(), cold_src[j],m.eb.total(),
++                                        cudaMemcpyHostToDevice,g.copy_stream);
++                } else {
++                    copy_crew_locked(cold_dst, cold_src, cold_staged, m.eb.total());
++                    cudaMemcpyAsync(g.d_cold_stage[cold_buf], g.h_cold_stage[cold_buf],
+                                 (size_t)cold_staged * m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
++                }
+                 cudaEventRecord(g.ev_cold_copy[cold_buf], g.copy_stream);
+                 plan.cold_dec_buf = cold_buf;
+             }
+@@ -5838,6 +5929,7 @@
+                     auto& st = *g.cold_streamer;
+                     std::lock_guard<std::mutex> lk(st.mu);
+                     st.expert_srcs = plan.cold_stream_srcs.data();
++                    st.direct_dma = m.direct_dma;
+                     st.n_total = (int)plan.cold_pcie.size();
+                     st.eb_total = m.eb.total();
+                     st.round_slots = g.cold_stage_slots;
+@@ -6044,9 +6136,9 @@
+                 m.slot_to_expert[(size_t)victim_slot] = -1;
+                 uint8_t* const pdst = g.h_promo_ring[ri];
+                 const uint8_t* const psrc = m.host_w1_p(cand);
+-                copy_crew_locked(&pdst, &psrc, 1, m.eb.total());
++                if(!m.direct_dma) copy_crew_locked(&pdst, &psrc, 1, m.eb.total());
+                 cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+-                                g.h_promo_ring[ri], m.eb.total(),
++                                m.direct_dma?psrc:g.h_promo_ring[ri], m.eb.total(),
+                                 cudaMemcpyHostToDevice, g.copy_stream);
+                 cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                 g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+@@ -8346,10 +8438,15 @@
+         bool enable_cold_dec = false;
+         int cold_min_t = 9;
+         if (impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+-            const bool prefill_eligible = (Tmax >= 32 && nc_tc_ok(g.sm_version));
++            // V100: TQ2_T grouped dispatch falls back to our sm70 DP4A kernels.
++            // Do not change nc_tc_ok: true there would select unsupported BF16/IMMA instructions.
++            const bool v70_tq = g.sm_version == 70 && impl_->tq_expert_count > 0;
++            const bool prefill_eligible = Tmax >= 32 && (nc_tc_ok(g.sm_version) || (v70_tq && pcie_cold_mode>0));
+             if (prefill_eligible && pcie_cold_mode > 0) {
+                 enable_cold_stage = true;
+-                cold_min_t = 9;
++                cold_min_t = v70_tq ? 128 : 9;
++                if (v70_tq && std::getenv("V70_STREAM_MIN")) cold_min_t = std::max(32, std::atoi(std::getenv("V70_STREAM_MIN")));
++                if (v70_tq) std::fprintf(stderr,"[v70] TQ2_T streaming GPU prefill from T=%d\n",cold_min_t);
+             }
+ #if defined(STRATA_USE_HIP)
+             const bool dec_auto_eligible = false;
+@@ -8650,28 +8747,12 @@
+             if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
+             slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
+         }
+-        if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
+-            size_t total_exp_bytes = 0;
+-            for (auto& pr : gpu_moes) {
+-                MoeLayerWeights* mp = pr.first;
+-                g.elastic_moes.push_back(mp);
+-                g.elastic_moe_off.push_back(total_exp_bytes);
+-                g.elastic_moe_max_slots.push_back(slots_per_layer);
+-                total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
+-            }
+-            if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
+-                !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
+-                    return nc_vmm_chunk_new(g.dev_id, g.elastic_exp_vmm.granularity());
+-                })) {
+-                err = "CUDA VMM (--elastic) expert pool allocation failed on GPU " + std::to_string(g.dev_id);
+-                return false;
+-            }
+-            for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+-                g.elastic_moes[i]->d_expert_pool = g.elastic_exp_vmm.base() + g.elastic_moe_off[i];
+-            }
+-        }
++        // The elastic pool unmaps its tail first. Preserve the frequently called
++        // MTP head when the growing context borrows pages. Move offsets only.
++        const bool front_mtp=opts.elastic && g.sm_version==70 && !impl_->peer.active() &&
++            impl_->mtp.loaded && !gpu_moes.empty() && gpu_moes.back().second<0 && std::getenv("V70_MTP_FRONT");
+         std::vector<int> layer_slots(gpu_moes.size(), slots_per_layer);
+-        if (placement_.eprof_loaded && !opts.elastic && !impl_->peer.active() &&
++        if (placement_.eprof_loaded && (!opts.elastic || (front_mtp && std::getenv("V70_PLAN"))) && !impl_->peer.active() &&
+             !gpu_moes.empty() && slots_per_layer > 0 && slots_per_layer < cfg_.num_experts) {
+             std::vector<size_t> non_mtp_pos;
+             std::vector<size_t> non_mtp_eb;
+@@ -8695,6 +8776,37 @@
+                     for (size_t k = 0; k < non_mtp_pos.size(); ++k) {
+                         layer_slots[non_mtp_pos[k]] = planned[k];
+                     }
++                }
++            }
++        }
++        if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
++            size_t total_exp_bytes = 0;
++            for (size_t step=0;step<gpu_moes.size();++step) {
++                size_t pos=front_mtp ? (step==0 ? gpu_moes.size()-1 : step-1) : step;
++                auto& pr=gpu_moes[pos];
++                const int cap=layer_slots[pos];
++                MoeLayerWeights* mp = pr.first;
++                g.elastic_moes.push_back(mp);
++                g.elastic_moe_off.push_back(total_exp_bytes);
++                g.elastic_moe_max_slots.push_back(cap);
++                if (cap<1 || cap>cfg_.num_experts) {err="Invalid elastic slot budget";return false;}
++                total_exp_bytes += (size_t)cap * mp->eb.total();
++            }
++            if (total_exp_bytes>avail_b) { err="Oversized elastic expert pool";return false; }
++            if (front_mtp) std::fprintf(stderr,"[v70] MTP before main layers in elastic pool, %d slots, %zu bytes per expert\n",
++                                         layer_slots.back(),gpu_moes.back().first->eb.total());
++            if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
++                !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
++                    return nc_vmm_chunk_new(g.dev_id, g.elastic_exp_vmm.granularity());
++                })) {
++                err = "CUDA VMM (--elastic) expert pool allocation failed on GPU " + std::to_string(g.dev_id);
++                return false;
++            }
++            for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
++                g.elastic_moes[i]->d_expert_pool = g.elastic_exp_vmm.base() + g.elastic_moe_off[i];
++                if(front_mtp && std::getenv("V70_SPREAD") && opts.max_slots==1 && g.elastic_moes.size()>1){
++                    size_t end=g.elastic_moe_off[i]+(size_t)g.elastic_moe_max_slots[i]*g.elastic_moes[i]->eb.total();
++                    g.v70_end.push_back((int64_t)(end/g.elastic_exp_vmm.granularity()));
+                 }
+             }
+         }
+@@ -10511,7 +10623,28 @@
+                 }
+             }
+         }
+-        const int drop_idx = nc_select_checkpoint_to_drop(positions, seqs, opts_.checkpoint_every, head_idx);
++        // A short generation can create more than two later checkpoints.
++        // Set aside the newest matching multimodal boundary, only when there
++        // is room for the head, interval checkpoint and two newest as well.
++        int keep=-1;
++        if(max_ckpts>=6 && std::any_of(cp.tokens.begin(),cp.tokens.end(),[](int id){return id < -1;})){
++            for(int i=0;i<(int)sl.checkpoints.size();++i){
++                const auto& c=sl.checkpoints[(size_t)i];
++                if(i==head_idx || c.pos<=0 || c.pos>=cp.pos || (size_t)c.pos!=c.tokens.size()) continue;
++                if(keep>=0 && positions[(size_t)keep]>=c.pos) continue;
++                const int id=c.tokens.back();
++                if(id!=TekkenTokenizer::ID_INST && id!=TekkenTokenizer::ID_TOOL_RESULTS &&
++                   id!=TekkenTokenizer::ID_IMG_END) continue;
++                if(std::equal(c.tokens.begin(),c.tokens.end(),cp.tokens.begin())) keep=i;
++            }
++        }
++        if(keep>=0) {
++            positions.erase(positions.begin()+keep);
++            seqs.erase(seqs.begin()+keep);
++            if(head_idx>keep) --head_idx;
++        }
++        int drop_idx = nc_select_checkpoint_to_drop(positions, seqs, opts_.checkpoint_every, head_idx);
++        if(keep>=0 && drop_idx>=keep) ++drop_idx;
+         if (drop_idx < 0 || drop_idx >= (int)sl.checkpoints.size()) break;
+         sl.checkpoints.erase(sl.checkpoints.begin() + drop_idx);
+     }
+@@ -14933,7 +15066,54 @@
+             if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
+             return row.data();
+         };
++        // A slightly wider GPU threshold leaves rounding and the final cut to nc_sampling_dist_from_cands.
++        // Overflows and pathological rows are verified using the full original host path.
++        static const int compact = std::getenv("V70_COMPACT")?std::atoi(std::getenv("V70_COMPACT")):0;
++        if(compact && sp->temp>0.f && sp->min_p>1e-6f && sp->min_p<1.f &&
++           Vlen<=6 && Vlen<=gl.logits_cap && Vlen==(int)draft_ids.size()+1){
++            constexpr int cap=1024, stride=cap+64;
++            thread_local int32_t cnt[6], tok[6*stride];
++            thread_local float val[6*cap];
++            for(int i=0;i<Vlen;i++)
++                nc_filter_logits_f32(gl.d_logits+(size_t)i*V,V,sp->temp,sp->min_p*0.999f,
++                       gl.d_cand_max+i*64,gl.d_cand_cnt+i,gl.d_cand_val+i*cap,gl.d_cand_id+i*stride,cap,gl.stream);
++            NC_CUDA_CHECK(cudaMemcpyAsync(cnt,gl.d_cand_cnt,Vlen*sizeof(int32_t),cudaMemcpyDeviceToHost,gl.stream));
++            NC_CUDA_CHECK(cudaMemcpyAsync(tok,gl.d_cand_id,Vlen*stride*sizeof(int32_t),cudaMemcpyDeviceToHost,gl.stream));
++            NC_CUDA_CHECK(cudaMemcpyAsync(val,gl.d_cand_val,Vlen*cap*sizeof(float),cudaMemcpyDeviceToHost,gl.stream));
++            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
++            thread_local std::vector<std::pair<float,int>> tmp;
++            NcSamplingDist dist;
++            for(int i=0;i<Vlen;i++){
++                if(cnt[i]>0 && cnt[i]<=cap){
++                    tmp.clear();
++                    for(int j=0;j<cnt[i];j++)tmp.emplace_back(val[i*cap+j],tok[i*stride+j]);
++                    nc_sampling_dist_from_cands(tmp.data(),tmp.size(),*sp,dist);
++                    if(compact==2){
++                        const auto* full=target_logits(i); if(!full){accepted=-1;break;}
++                        NcSamplingDist ref;
++                        nc_sampling_dist(full,V,*sp,ref);
++                        if(ref.ids!=dist.ids || ref.w!=dist.w || ref.total!=dist.total || ref.greedy!=dist.greedy){
++                            err="V70 target probability mismatch";return false;
++                        }
++                    }
++                } else {
++                    const auto* full=target_logits(i);if(!full){accepted=-1;break;}
++                    nc_sampling_dist(full,V,*sp,dist);
++                }
++                bool accept=false;
++                const bool last=i==Vlen-1;
++                int id=last ? nc_sample_dist(dist,*rng)
++                       : (use_draft_sample && (size_t)i<draft_dists.size()) ?
++                          nc_spec_accept_or_resample_q(dist,draft_dists[i],draft_ids[i],*rng,accept)
++                       : nc_spec_accept_or_resample(dist,draft_ids[i],*rng,accept);
++                if(filter){id=(*filter)(id);accept=!last && id==draft_ids[i];}
++                out_tokens.push_back(id);
++                if(!accept)break;
++                ++accepted;
++            }
++        } else {
+         accepted = nc_spec_verify_drafts(draft_ids, use_draft_sample ? &draft_dists : nullptr, V, *sp, target_logits, *rng, out_tokens, filter);
++        }
+         if (accepted < 0) {
+             err = "MTP speculative sampling: logits copy failed: " + copy_err;
+             return false;
+@@ -18672,3 +18852,11 @@
+ }
+ 
+ }  // namespace strata::nemochonk
++
++namespace strata::nemochonk {
++bool NcEngine::encode_picture(const std::string& path, PictureRef& picture, std::string& err) const {
++    if (!has_mmproj()) { err = "mmproj not loaded"; return false; }
++    return impl_->mmproj.encode_picture(path, picture, err);
++}
++
++}
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // engine/src/nemochonk/nc_kernels.cu - Multi-SM (sm_75..sm_120) roofline CUDA kernels for Mistral 5 NemoChonk.
+ #include "nc_kernels.cuh"
+ #include "strata/kernels/dp4a.hpp"
+@@ -5478,11 +5479,107 @@
+         pos_start, max_kv, idx_heads, w_scale, row_bytes);
+ }
+ 
++// Volta sm_70 cannot execute the sm_75 mma.sync.m16n8k8 instruction.
++// Share 64 Q8 keys across 16 queries. Each warp computes a 16x16 tile
++// with native Volta WMMA and FP32 accumulation. No extra kv quantization.
++#if !defined(STRATA_USE_HIP)
++__global__ void __launch_bounds__(128,2)
++v70_idx_q8(const __nv_bfloat16* __restrict__ qs,const __nv_bfloat16* __restrict__ ws,
++      const uint8_t* __restrict__ ks,float* __restrict__ scores,
++      int pos,int T,int stride,int heads,float scale,int rb) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    namespace wm=nvcuda::wmma;
++    const int t0=blockIdx.y*16,j0=blockIdx.x*64;
++    const int tid=threadIdx.x,warp=tid>>5,lane=tid&31;
++    const int nt=min(T-t0,16),nk=min(64,pos+t0+nt-j0);
++    if(nt<=0||nk<=0)return;
++    __shared__ __align__(32) __half K[64][136],Q[16][136];
++    __shared__ __align__(32) float D[4][256];
++    __shared__ float kscl[64],qw[16];
++    #pragma unroll
++    for(int i=0;i<8;i++){
++        int k=(tid>>4)+i*8,col=(tid&15)*8;
++        uint2 v={0,0};
++        if(k<nk){
++            const auto* row=ks+(size_t)(j0+k)*rb;
++            v=__ldg(reinterpret_cast<const uint2*>(row)+(tid&15));
++            if(!col)kscl[k]=__ldg(reinterpret_cast<const float*>(row+128));
++        }
++        auto p=reinterpret_cast<__half2*>(&K[k][col]);
++        #pragma unroll
++        for(int z=0;z<4;z++){
++            uint32_t b=(z<2?v.x:v.y)>>(16*(z&1));
++            p[z]=__floats2half2_rn(float(int8_t(b)),float(int8_t(b>>8)));
++        }
++    }
++    float total[8]={};
++    for(int h=0;h<heads;h++){
++        #pragma unroll
++        for(int i=0;i<4;i++){
++            int t=i*4+warp;
++            uint2 b={0,0};
++            if(t<nt)b=__ldg(reinterpret_cast<const uint2*>(qs+((size_t)(t0+t)*heads+h)*128)+lane);
++            float2 a=nc_bf162_to_f32x2_dev(b.x),c=nc_bf162_to_f32x2_dev(b.y);
++            int e=0;
++            #pragma unroll
++            for(int j=0;j<4;j++){
++                unsigned u=(j<2?b.x:b.y)>>(16*(j&1));
++                int x=(u>>7)&255;
++                if(x!=255)e=max(e,x);
++            }
++            #pragma unroll
++            for(int k=16;k;k>>=1)e=max(e,__shfl_xor_sync(0xffffffff,e,k));
++            const int E=max(-126,min(126,e-141));
++            float inv=__uint_as_float((127-E)<<23);
++            if(!lane)qw[t]=(t<nt)?nc_bf16_to_f32_dev(__ldg(ws+(t0+t)*heads+h))*scale*__uint_as_float((127+E)<<23):0.f;
++            __half2* row=reinterpret_cast<__half2*>(Q[t])+lane*2;
++            row[0]=__floats2half2_rn(a.x*inv,a.y*inv);
++            row[1]=__floats2half2_rn(c.x*inv,c.y*inv);
++        }
++        __syncthreads();
++        wm::fragment<wm::matrix_a,16,16,16,__half,wm::row_major> fa;
++        wm::fragment<wm::matrix_b,16,16,16,__half,wm::col_major> fb;
++        wm::fragment<wm::accumulator,16,16,16,float> fd;
++        wm::fill_fragment(fd,0.f);
++        #pragma unroll
++        for(int col=0;col<128;col+=16){
++            wm::load_matrix_sync(fa,&Q[0][col],136);
++            wm::load_matrix_sync(fb,&K[16*warp][col],136);
++            wm::mma_sync(fd,fa,fb,fd);
++        }
++        wm::store_matrix_sync(D[warp],fd,16,wm::mem_row_major);
++        __syncwarp();
++        #pragma unroll
++        for(int i=0;i<8;i++){
++            int e=lane+32*i;
++            total[i]=fmaf(qw[e>>4],fmaxf(0.f,D[warp][e]),total[i]);
++        }
++        __syncthreads();
++    }
++    #pragma unroll
++    for(int i=0;i<8;i++){
++        int r=2*i+(lane>>4), j=16*warp+(lane&15);
++        if(r<nt && j0+j<=pos+t0+r)scores[(size_t)(t0+r)*stride+j0+j]=total[i]*kscl[j];
++    }
++#endif
++}
++static bool use_v70_idx(int T) {
++    if(T<16)return false;
++    static const bool enabled=std::getenv("V70_IDX")!=nullptr;
++    return enabled;
++}
++#endif
+ bool nc_dsa_indexer_scores_q8_tc(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                  const void* idx_k_cache, float* score_scratch,
+                                  int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream) {
+     if (T <= 0 || idx_dim != 128 || idx_heads <= 0 || idx_heads > 8) return false;
+ #if !defined(STRATA_USE_HIP)
++    if(use_v70_idx(T)){
++        v70_idx_q8<<<dim3((pos_start+T+63)/64,(T+15)/16),128,0,stream>>>(
++           q_idx,w_idx,static_cast<const uint8_t*>(idx_k_cache),score_scratch,
++           pos_start,T,pos_start+T,idx_heads,1.f/sqrtf(float(idx_dim*idx_heads)),(int)nc_idx_kv_row_bytes(idx_dim,NcIdxKvType::Q8));
++        return true;
++    }
+     if (T >= 16 && nc_dsa_q8_tc_ready(stream)) {
+         const int max_kv = pos_start + T;
+         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+@@ -6519,7 +6616,11 @@
+         }
+         const int row_bytes = (int)nc_idx_kv_row_bytes(idx_dim, NcIdxKvType::Q8);
+ #if !defined(STRATA_USE_HIP)
+-        if (!scores_only && use_tc && T >= 16 && nc_dsa_q8_tc_ready(stream)) {
++        if (!scores_only && use_v70_idx(T)){
++            v70_idx_q8<<<dim3((max_kv+63)/64,(T+15)/16),128,0,stream>>>(
++                q_idx,w_idx,static_cast<const uint8_t*>(idx_k_cache),score_scratch,
++                pos_start,T,max_kv,idx_heads,w_scale,row_bytes);
++        } else         if (!scores_only && use_tc && T >= 16 && nc_dsa_q8_tc_ready(stream)) {
+             dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
+             k_dsa_indexer_scores_tc_q8<<<grid_tc, 128, 0, stream>>>(
+                 q_idx, w_idx, static_cast<const uint8_t*>(idx_k_cache), score_scratch,
+diff --git a/engine/src/nemochonk/nc_kquant_kernels.cu b/engine/src/nemochonk/nc_kquant_kernels.cu
+--- a/engine/src/nemochonk/nc_kquant_kernels.cu
++++ b/engine/src/nemochonk/nc_kquant_kernels.cu
+@@ -997,6 +997,8 @@
+     int dev = -1;
+     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+     const int sm = nc_device_sm_version(dev);
++    static const int v70_r4=std::getenv("V70_R4") ? std::atoi(std::getenv("V70_R4")) : 0;
++    if(sm==70 && v70_r4>0 && N>=v70_r4) return true;
+     return (sm >= 75 && sm <= 79);
+ #endif
+ }
+diff --git a/engine/src/nemochonk/nc_tq_kernels.cu b/engine/src/nemochonk/nc_tq_kernels.cu
+--- a/engine/src/nemochonk/nc_tq_kernels.cu
++++ b/engine/src/nemochonk/nc_tq_kernels.cu
+@@ -367,6 +367,133 @@
+                 }
+             }
+             __syncthreads();
++        }
++    }
++}
++
++// V100 sm70 TQ2_T, fixed Nano 768 x 4096 geometry. No changes to the
++// 128-value Hadamard, integer dot scale, accumulation order or quantizer.
++// Keep the same reduction tree as tq_warp_sum. Exchange half the
++// columns each stage and put the eight results in lanes 0,4,...,28.
++__device__ __forceinline__ float v70_fold(const float (&x)[8],int lane){
++    float a[4],b[2];
++    #pragma unroll
++    for(int k=0;k<4;++k){
++        float own=(lane&16)?x[k+4]:x[k];
++        float send=(lane&16)?x[k]:x[k+4];
++        a[k]=own+__shfl_xor_sync(0xffffffffu,send,16);
++    }
++    #pragma unroll
++    for(int k=0;k<2;++k){
++        float own=(lane&8)?a[k+2]:a[k];
++        float send=(lane&8)?a[k]:a[k+2];
++        b[k]=own+__shfl_xor_sync(0xffffffffu,send,8);
++    }
++    float v=((lane&4)?b[1]:b[0])+__shfl_xor_sync(0xffffffffu,(lane&4)?b[0]:b[1],4);
++    v+=__shfl_xor_sync(0xffffffffu,v,2);
++    return v+__shfl_xor_sync(0xffffffffu,v,1);
++}
++
++template<bool Fold>
++__global__ void __launch_bounds__(256, 2)
++v70_up(const uint8_t* __restrict__ x,const GpuExpertGroup* __restrict__ groups,
++       const int32_t* __restrict__ ids,uint8_t* __restrict__ out,float clamp,
++       const float* __restrict__ signs) {
++    const auto g=groups[blockIdx.y];
++    if(g.count<=0) return;
++    const int base=blockIdx.x*128, lane=threadIdx.x&31, w=threadIdx.x>>5;
++    __shared__ alignas(16) uint16_t lut[2048];
++    __shared__ uint4 x4[8*60];
++    __shared__ float rel[8][128];
++    reinterpret_cast<uint4*>(lut)[threadIdx.x]=__ldg(reinterpret_cast<const uint4*>(tq_lut_i8)+threadIdx.x);
++    for(int off=0;off<g.count;off+=8){
++        int n=min(8,g.count-off), idx=g.tok_offset+off;
++        // Two contiguous 16-byte loads per lane. Omit unused activation sums.
++        if(w<n){
++            auto xx=reinterpret_cast<const uint4*>(x+(size_t)__ldg(ids+idx+w)*960);
++            x4[w*60+lane]=__ldg(xx+lane);
++            if(lane<22)x4[w*60+lane+32]=__ldg(xx+lane+32);
++        }
++        __syncthreads();
++        #pragma unroll 1
++        for(int i=0;i<8;i++){
++            int rr=(i*8+w)*2;
++            auto p=g.w1_packed+(size_t)(base+rr)*204;
++            const uint8_t* rows[2]={p,p+204};
++            float acc[2][8]={};
++            warp_dot_tq<8,8,2,true>(rows,768,lut,reinterpret_cast<uint8_t*>(x4),960,n,lane,acc);
++            if constexpr(Fold){
++                float a=v70_fold(acc[0],lane),b=v70_fold(acc[1],lane);
++                int j=lane>>2;
++                if((lane&3)==0 && j<n){
++                    rel[j][rr]=tq_clamped_relu2(a,clamp);
++                    rel[j][rr+1]=tq_clamped_relu2(b,clamp);
++                }
++            } else {
++            #pragma unroll
++            for(int j=0;j<8;j++)if(j<n){
++                float a=tq_warp_sum(acc[0][j]),b=tq_warp_sum(acc[1][j]);
++                if(!lane){rel[j][rr]=tq_clamped_relu2(a,clamp);rel[j][rr+1]=tq_clamped_relu2(b,clamp);}
++            }
++            }
++        }
++        __syncthreads();
++        if(w<n){
++            float v[4];
++            #pragma unroll
++            for(int k=0;k<4;k++)v[k]=rel[w][32*k+lane]*(signs?__ldg(signs+base+32*k+lane):1.f);
++            tq_fwht128_warp(v,lane);
++            tq_store_q8_block_128(v,base>>5,lane,out+(size_t)(idx+w)*5120,4096,512);
++        }
++        __syncthreads();
++    }
++}
++
++template<bool Fold>
++__global__ void __launch_bounds__(256, 2)
++v70_down(const uint8_t* __restrict__ x,const GpuExpertGroup* __restrict__ groups,
++         const int32_t* __restrict__ ids,const float* __restrict__ weights,float* __restrict__ out) {
++    const auto g=groups[blockIdx.y];
++    if(g.count<=0) return;
++    const int lane=threadIdx.x&31, w=threadIdx.x>>5, r=blockIdx.x*16+2*w;
++    __shared__ alignas(16) uint16_t lut[2048];
++    __shared__ uint4 tile[8][72];
++    reinterpret_cast<uint4*>(lut)[threadIdx.x]=__ldg(reinterpret_cast<const uint4*>(tq_lut_i8)+threadIdx.x);
++    for(int off=0;off<g.count;off+=8){
++        int n=min(8,g.count-off),idx=g.tok_offset+off;
++        float acc[2][8]={};
++        #pragma unroll 1
++        for(int t=0;t<4;t++){
++            if(w<n){
++                const auto p=reinterpret_cast<const uint4*>(x+(size_t)(idx+w)*5120);
++                tile[w][lane]=__ldg(p+64*t+lane);
++                tile[w][lane+32]=__ldg(p+64*t+lane+32);
++                if(lane<8)tile[w][64+lane]=__ldg(p+256+t*8+lane);
++            }
++            __syncthreads();
++            auto p=g.w2_packed+(size_t)r*1088+t*272;
++            const uint8_t* rows[2]={p,p+1088};
++            warp_dot_tq<8,8,2,true>(rows,1024,lut,reinterpret_cast<uint8_t*>(tile),1152,n,lane,acc);
++            __syncthreads();
++        }
++        if constexpr(Fold){
++            float a=v70_fold(acc[0],lane),b=v70_fold(acc[1],lane);
++            int j=lane>>2;
++            if((lane&3)==0 && j<n){
++                int pos=__ldg(ids+idx+j)*768+r;
++                float scale=__ldg(weights+idx+j);
++                atomicAdd(out+pos,scale*a);atomicAdd(out+pos+1,scale*b);
++            }
++        } else {
++        #pragma unroll
++        for(int j=0;j<8;j++)if(j<n){
++            float a=tq_warp_sum(acc[0][j]),b=tq_warp_sum(acc[1][j]);
++            if(!lane){
++                int pos=__ldg(ids+idx+j)*768+r;
++                float scale=__ldg(weights+idx+j);
++                atomicAdd(out+pos,scale*a);atomicAdd(out+pos+1,scale*b);
++            }
++        }
+         }
+     }
+ }
+@@ -2519,6 +2646,30 @@
+                 latent_dim, inter_dim, i_cs);
+             return;
+         }
++        if constexpr (KB1==8 && KB2==8) {
++            static const int mode=std::getenv("V70_DP4A")?std::atoi(std::getenv("V70_DP4A")):0;
++            static const int dec=std::getenv("V70_DEC")?std::atoi(std::getenv("V70_DEC")):0;
++            const int pick=n_tokens>=9?mode:dec;
++            static const int fold=std::getenv("V70_FOLD")?std::atoi(std::getenv("V70_FOLD")):0;
++            if(pick && latent_dim==768 && inter_dim==4096 &&
++               n_groups<=65535 && had_w2 && w1_tok_ids && l_cs==960 && i_cs==5120) {
++                if(n_tokens>=9 && (fold&1) && (pick&1)) v70_up<true><<<dim3(32,gy_grp),256,0,stream>>>(
++                    w1_lat_img,d_groups,w1_tok_ids,inter_act_scratch,clamp_scale,d_had_w2_signs);
++                else if(pick&1) v70_up<false><<<dim3(32,gy_grp),256,0,stream>>>(
++                    w1_lat_img,d_groups,w1_tok_ids,inter_act_scratch,clamp_scale,d_had_w2_signs);
++                else k_tq_moe_w1_grouped_fast<8><<<dim3(32,gy_grp),256,0,stream>>>(
++                    w1_lat_img,d_groups,w1_tok_ids,n_groups,inter_act_scratch,
++                    latent_dim,inter_dim,l_cs,i_cs,i_dsz,clamp_scale,had_w2,d_had_w2_signs);
++                if(n_tokens>=9 && (fold&2) && (pick&2)) v70_down<true><<<dim3(48,gy_grp),256,0,stream>>>(
++                    inter_act_scratch,d_groups,d_group_tok_ids,d_group_weights,latent_accum);
++                else if(pick&2) v70_down<false><<<dim3(48,gy_grp),256,0,stream>>>(
++                    inter_act_scratch,d_groups,d_group_tok_ids,d_group_weights,latent_accum);
++                else k_tq_moe_w2_grouped<8><<<dim3(96,gy_grp),256,0,stream>>>(
++                    inter_act_scratch,d_groups,n_groups,d_group_tok_ids,d_group_weights,latent_accum,
++                    latent_dim,inter_dim,i_cs);
++                return;
++            }
++        }
+         dim3 g1((unsigned)(inter_dim >> 7), gy_grp);
+         k_tq_moe_w1_grouped_fast<KB1><<<g1, 256, 0, stream>>>(
+             w1_lat_img, d_groups, w1_tok_ids, n_groups, inter_act_scratch,
+diff --git a/engine/src/nemochonk/nc_main.cpp b/engine/src/nemochonk/nc_main.cpp
+--- a/engine/src/nemochonk/nc_main.cpp
++++ b/engine/src/nemochonk/nc_main.cpp
+@@ -552,7 +552,7 @@
+                 }
+ 
+                 struct EncodedImg {
+-                    std::vector<uint16_t> bf16;
++                    PictureRef ref;
+                     int tokens = 0;
+                 };
+                 std::vector<EncodedImg> enc_imgs(image_paths.size());
+@@ -564,12 +564,13 @@
+                         stopped_prefill = true;
+                         break;
+                     }
+-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
++                    if (!eng.encode_picture(image_paths[k], enc_imgs[k].ref, err)) {
+                         std::printf("ERR %s\n", err.c_str());
+                         std::fflush(stdout);
+                         img_encode_err = true;
+                         break;
+                     }
++                    enc_imgs[k].tokens=(int)(enc_imgs[k].ref->rows.size()/3072);
+                     img_total_tokens += (size_t)enc_imgs[k].tokens + 1; // vision tokens + [IMG_END]
+                 }
+                 if (img_encode_err) continue;
+@@ -590,48 +591,23 @@
+                     continue;
+                 }
+ 
+-                const int first_img_pos = replace_placeholders ? img_pos[0] : fallback_pos;
+-                if (first_img_pos > 0) {
+-                    const int reuse_lim = std::min<int>(first_img_pos + 1, (int)ids.size());
+-                    reused = eng.reuse_prefix_slot(slot, ids.data(), reuse_lim, err);
+-                    if (reused < 0) {
+-                        std::printf("ERR %s\n", err.c_str());
+-                        std::fflush(stdout);
+-                        continue;
+-                    }
+-                    if (reused > first_img_pos) {
+-                        eng.reset_slot(slot);
+-                        reused = 0;
+-                    }
+-                } else {
+-                    eng.reset_slot(slot);
+-                    reused = 0;
+-                }
+-                if (eng.num_slots() > 1) {
+-                    std::fprintf(stderr, "[nc-serve] slot=%d reused=%d/%zu reason=%s\n",
+-                                 slot, reused, effective_prompt_tokens, nc_route_reason_name(route_dec.reason));
+-                }
+-                if (reused > 0) {
+-                    std::printf("RESUME %d\n", reused);
+-                    std::fflush(stdout);
+-                }
+-
+                 static const int kImgEndTok = TekkenTokenizer::ID_IMG_END;
+                 struct PrefillOp {
+                     bool is_image = false;
+                     const int* ids_ptr = nullptr;
+                     const uint16_t* emb_ptr = nullptr;
+                     int len = 0;
++                    const NcImageHash* digest=nullptr;
+                 };
+                 std::vector<PrefillOp> ops;
+-                int cur = reused;
++                int cur = 0;
+                 if (replace_placeholders) {
+                     for (size_t k = 0; k < image_paths.size(); ++k) {
+                         if (img_pos[k] > cur) {
+                             ops.push_back({false, ids.data() + cur, nullptr, img_pos[k] - cur});
+                         }
+                         if (enc_imgs[k].tokens > 0) {
+-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
++                            ops.push_back({true, nullptr, enc_imgs[k].ref->rows.data(), enc_imgs[k].tokens, &enc_imgs[k].ref->digest});
+                         }
+                         ops.push_back({false, &kImgEndTok, nullptr, 1});
+                         cur = img_pos[k] + 1;
+@@ -645,7 +621,7 @@
+                     }
+                     for (size_t k = 0; k < image_paths.size(); ++k) {
+                         if (enc_imgs[k].tokens > 0) {
+-                            ops.push_back({true, nullptr, enc_imgs[k].bf16.data(), enc_imgs[k].tokens});
++                            ops.push_back({true, nullptr, enc_imgs[k].ref->rows.data(), enc_imgs[k].tokens, &enc_imgs[k].ref->digest});
+                         }
+                         ops.push_back({false, &kImgEndTok, nullptr, 1});
+                     }
+@@ -655,24 +631,76 @@
+                     }
+                 }
+ 
++                // Give the prefix tracker real text IDs and position-specific
++                // picture IDs. Hash exactly the BF16 rows consumed by the GPU.
++                std::vector<int> full;
++                full.reserve(effective_prompt_tokens);
++                for(const auto& op: ops){
++                    if(!op.is_image){
++                        full.insert(full.end(),op.ids_ptr,op.ids_ptr+op.len);
++                    }else{
++                        const auto& digest=*op.digest;
++                        for(int j=0;j<op.len;++j) full.push_back(nc_image_token_id(digest,j));
++                    }
++                }
++                if(full.size()!=effective_prompt_tokens){
++                    std::printf("ERR multimodal_length\n");
++                    std::fflush(stdout);
++                    continue;
++                }
++                reused=eng.reuse_prefix_slot(slot,full.data(),(int)full.size(),err);
++                if(reused<0){
++                    std::printf("ERR %s\n",err.c_str());std::fflush(stdout);continue;
++                }
++                std::fprintf(stderr,"[gyro9] multimodal reused %d of %zu, images %zu\n",reused,full.size(),image_paths.size());
++                if(reused>0){
++                    std::printf("RESUME %d\n",reused);std::fflush(stdout);
++                }
++                const int split=nc_prefix_split_pos(full.data(),(int)full.size(),reused,
++                    TekkenTokenizer::ID_EOS,TekkenTokenizer::ID_INST_END,TekkenTokenizer::ID_TOOL_RESULTS_END);
++                // Save the shared prefix before a replaceable question or tool result.
++                // ID_IMG_END follows the last BF16 row, so no partial image is reused.
++                int branch=0, image_end=0;
++                for(int j=(int)full.size()-1;j>=reused && (!branch || !image_end);--j) {
++                    const int id=full[(size_t)j];
++                    if(!branch && (id==TekkenTokenizer::ID_INST || id==TekkenTokenizer::ID_TOOL_RESULTS))
++                        branch=j+1;
++                    if(!image_end && id==kImgEndTok) image_end=j+1;
++                }
++                // Keep one extra checkpoint in long final text spans, including
++                // interrupted tool calls that change the last few tokens on retry.
++                const int tail=(!ops.empty() && !ops.back().is_image && ops.back().len>=4096 &&
++                    (int)full.size()-reused>=4096) ? (int)full.size()-96 : 0;
++                int op_start=0;
+                 eng.reset_stats();
+                 int forwarded = 0;
+                 for (size_t oi = 0; oi < ops.size(); ++oi) {
+                     const auto& op = ops[oi];
+-                    int op_off = 0;
++                    const int start=op_start;
++                    op_start+=op.len;
++                    if(op_start<=reused) continue;
++                    int op_off=std::max(0,reused-start);
++                    if(op.is_image && op_off==0 && start>reused && start>=16 &&
++                       std::none_of(ops.begin()+oi+1,ops.end(),[](const auto& later){return later.is_image;})){
++                        eng.save_prefix_checkpoint_slot(slot);
++                    }
+                     while (op_off < op.len) {
+                         if (is_stopped()) {
+                             stopped_prefill = true;
+                             break;
+                         }
+-                        const int chunk = std::min(op.len - op_off, step_chunk);
++                        int chunk=std::min(op.len-op_off,step_chunk);
++                        if(!op.is_image) for(int boundary:{tail,split,branch,image_end}){
++                            if(boundary>start+op_off && boundary<start+op_off+chunk)
++                                chunk=boundary-start-op_off;
++                        }
+                         const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
+                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
+                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
+                         bool fwd_ok = op.is_image
+                             ? eng.forward_embeddings_bf16_slot(slot, op.emb_ptr + (size_t)op_off * (size_t)cfg.dim,
+                                                                chunk, want_logits,
+-                                                               want_logits ? &logits : nullptr, greedy_ptr, err)
++                                                               want_logits ? &logits : nullptr, greedy_ptr, err, full.data()+start+op_off)
+                             : eng.forward_tokens_slot(slot, op.ids_ptr + op_off, chunk, want_logits,
+                                                       want_logits ? &logits : nullptr, greedy_ptr, err);
+                         if (!fwd_ok) {
+@@ -682,6 +710,9 @@
+                             break;
+                         }
+                         op_off += chunk;
++                        if(!op.is_image && start+op_off>=16 &&
++                           (start+op_off==split || start+op_off==tail || start+op_off==branch || start+op_off==image_end))
++                            eng.save_prefix_checkpoint_slot(slot);
+                         forwarded += chunk;
+                         const double cur_pp_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0).count();
+@@ -753,7 +784,7 @@
+                     std::chrono::steady_clock::now() - t0).count();
+             }
+ 
+-            if (!stopped_prefill && image_paths.empty() && eng.slot_pos(slot) >= 16) {
++            if (!stopped_prefill && eng.slot_pos(slot) >= 16) {
+                 eng.save_prefix_checkpoint_slot(slot);
+             }
+             if (stopped_prefill) {
+@@ -889,7 +920,7 @@
+ 
+             const double tg_ms = std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - tg0).count();
+-            if (gen_cnt > 0 && image_paths.empty() && eng.slot_pos(slot) >= 16 &&
++            if (gen_cnt > 0 && eng.slot_pos(slot) >= 16 &&
+                 std::strcmp(finish, "hold") != 0 && std::strcmp(finish, "stopped") != 0) {
+                 eng.save_prefix_checkpoint_slot(slot);
+             }
+diff --git a/engine/src/nemochonk/nc_engine.hpp b/engine/src/nemochonk/nc_engine.hpp
+--- a/engine/src/nemochonk/nc_engine.hpp
++++ b/engine/src/nemochonk/nc_engine.hpp
+@@ -1,5 +1,6 @@
+ // engine/src/nemochonk/nc_engine.hpp - Native Strata multi-GPU + hybrid CPU/GPU engine for Mistral 5 NemoChonk-Nano-95B-A7B.
+ #pragma once
++#include "pp_image.hpp"
+ #include <cmath>
+ 
+ #include "nc_config.hpp"
+@@ -476,6 +477,7 @@
+     bool probe_image_bytes(const uint8_t* raw, size_t raw_len, int& out_tokens, std::string& err) const;
+     bool encode_image_bytes(const uint8_t* raw, size_t raw_len, std::vector<uint16_t>& out_bf16,
+                             int& out_tokens, std::string& err, bool* out_bad_input = nullptr) const;
++    bool encode_picture(const std::string& path, PictureRef& picture, std::string& err) const;
+     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                            int& out_tokens, std::string& err) const;
+     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
+diff --git a/engine/src/nemochonk/nc_mmproj.hpp b/engine/src/nemochonk/nc_mmproj.hpp
+--- a/engine/src/nemochonk/nc_mmproj.hpp
++++ b/engine/src/nemochonk/nc_mmproj.hpp
+@@ -1,5 +1,6 @@
+ // engine/src/nemochonk/nc_mmproj.hpp - Native Pixtral vision encoder (mmproj tensors in a GGUF file) for NemoChonk.
+ #pragma once
++#include "pp_image.hpp"
+ 
+ #include "nc_gguf.hpp"
+ #include "nc_image_cache.hpp"
+@@ -106,6 +107,7 @@
+     bool encode_image_bytes(const uint8_t* raw, size_t raw_len, std::vector<uint16_t>& out_bf16,
+                             int& out_tokens, std::string& err, bool* out_bad_input = nullptr) const;
+ 
++    bool encode_picture(const std::string& path, PictureRef& picture, std::string& err) const;
+     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
+                            int& out_tokens, std::string& err) const;
+ 
+diff --git a/engine/src/nemochonk/pp_image.hpp b/engine/src/nemochonk/pp_image.hpp
+new file mode 100644
+--- /dev/null
++++ b/engine/src/nemochonk/pp_image.hpp
+@@ -0,0 +1,11 @@
++#pragma once
++#include "nc_image_cache.hpp"
++#include <memory>
++#include <vector>
++namespace strata::nemochonk {
++struct PanelPicture {
++    NcImageHash digest;
++    std::vector<uint16_t> rows;
++};
++using PictureRef=std::shared_ptr<const PanelPicture>;
++}
